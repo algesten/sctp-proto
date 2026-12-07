@@ -179,6 +179,10 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) n_bytes: usize,
     /// `n_bytes` of this queue and of every queue that shares the counter.
     total_bytes: Option<Arc<AtomicUsize>>,
+    /// Number of chunks held.
+    pub(crate) n_chunks: usize,
+    /// `n_chunks` of this queue and of every queue that shares the counter.
+    total_chunks: Option<Arc<AtomicUsize>>,
     pub(crate) max_message_size: u32,
 }
 
@@ -186,6 +190,9 @@ impl Drop for ReassemblyQueue {
     fn drop(&mut self) {
         if let Some(total) = &self.total_bytes {
             total.fetch_sub(self.n_bytes, Ordering::Relaxed);
+        }
+        if let Some(total) = &self.total_chunks {
+            total.fetch_sub(self.n_chunks, Ordering::Relaxed);
         }
     }
 }
@@ -206,15 +213,23 @@ impl ReassemblyQueue {
             unordered_chunks: VecDeque::new(),
             n_bytes: 0,
             total_bytes: None,
+            n_chunks: 0,
+            total_chunks: None,
             max_message_size,
         }
     }
 
-    /// Counts the bytes of this queue in `total` as well, so that the owner
-    /// of several queues knows what they hold together without asking each.
-    pub(crate) fn counted_in(mut self, total: Arc<AtomicUsize>) -> Self {
+    /// Counts the bytes and the chunks of this queue in the totals as well,
+    /// so that the owner of several queues knows what they hold together
+    /// without asking each.
+    pub(crate) fn counted_in(
+        mut self,
+        total_bytes: Arc<AtomicUsize>,
+        total_chunks: Arc<AtomicUsize>,
+    ) -> Self {
         debug_assert!(self.n_bytes == 0 && self.total_bytes.is_none());
-        self.total_bytes = Some(total);
+        self.total_bytes = Some(total_bytes);
+        self.total_chunks = Some(total_chunks);
         self
     }
 
@@ -233,6 +248,7 @@ impl ReassemblyQueue {
                     return Err(Error::ErrInboundPacketTooLarge);
                 }
                 self.add_num_bytes(size);
+                self.add_num_chunks(1);
                 self.unordered
                     .push_back(Chunks::new(0, chunk.payload_type, vec![chunk]));
                 return Ok(true);
@@ -266,6 +282,7 @@ impl ReassemblyQueue {
                 return Err(Error::ErrInboundPacketTooLarge);
             }
             self.add_num_bytes(size);
+            self.add_num_chunks(1);
 
             // From here on `at` is the run that takes the chunk.
             let runs = &mut self.unordered_chunks;
@@ -317,6 +334,7 @@ impl ReassemblyQueue {
             }
 
             self.add_num_bytes(size);
+            self.add_num_chunks(1);
 
             let at = found.unwrap_or_else(|| {
                 // The sets stay sorted when the new SSN is less than half
@@ -373,6 +391,7 @@ impl ReassemblyQueue {
         };
 
         self.subtract_num_bytes(chunks.len());
+        self.subtract_num_chunks(chunks.chunks.len());
 
         Some(chunks)
     }
@@ -388,6 +407,13 @@ impl ReassemblyQueue {
                 n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
             });
         self.subtract_num_bytes(num_bytes);
+        let num_chunks = self
+            .ordered
+            .iter()
+            .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
+            .map(|s| s.chunks.len())
+            .sum();
+        self.subtract_num_chunks(num_chunks);
 
         self.ordered
             .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
@@ -441,6 +467,13 @@ impl ReassemblyQueue {
             .map(|chunk| chunk.user_data.len())
             .sum();
         self.subtract_num_bytes(num_bytes);
+        let num_chunks = self
+            .ordered
+            .iter()
+            .filter(is_abandoned_partial)
+            .map(|chunks| chunks.chunks.len())
+            .sum();
+        self.subtract_num_chunks(num_chunks);
         self.ordered.retain(|chunks| {
             !sna16lte(chunks.ssn, last_ssn)
                 || chunks.is_complete()
@@ -539,6 +572,7 @@ impl ReassemblyQueue {
             run.n_bytes -= n_bytes;
             let emptied = run.chunks.is_empty();
             self.subtract_num_bytes(n_bytes);
+            self.subtract_num_chunks(n_chunks);
             if !emptied {
                 break;
             }
@@ -563,5 +597,20 @@ impl ReassemblyQueue {
 
     pub(crate) fn get_num_bytes(&self) -> usize {
         self.n_bytes
+    }
+
+    fn add_num_chunks(&mut self, n_chunks: usize) {
+        self.n_chunks += n_chunks;
+        if let Some(total) = &self.total_chunks {
+            total.fetch_add(n_chunks, Ordering::Relaxed);
+        }
+    }
+
+    fn subtract_num_chunks(&mut self, n_chunks: usize) {
+        let n_chunks = n_chunks.min(self.n_chunks);
+        self.n_chunks -= n_chunks;
+        if let Some(total) = &self.total_chunks {
+            total.fetch_sub(n_chunks, Ordering::Relaxed);
+        }
     }
 }

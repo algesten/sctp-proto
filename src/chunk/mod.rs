@@ -127,6 +127,10 @@ pub(crate) type ErrorCauseUnrecognizedChunkType = ErrorCause;
 ///
 pub(crate) type ErrorCauseProtocolViolation = ErrorCause;
 
+/// The "No User Data" error cause, RFC 9260 section 3.3.10.9. Its value is
+/// the TSN of the DATA chunk that had no user data.
+pub(crate) type ErrorCauseNoUserData = ErrorCause;
+
 pub(crate) const ERROR_CAUSE_HEADER_LENGTH: usize = 4;
 
 /// makes ErrorCauseHeader printable
@@ -137,6 +141,14 @@ impl fmt::Display for ErrorCause {
 }
 
 impl ErrorCause {
+    /// The "No User Data" cause for the DATA chunk with this TSN.
+    pub(crate) fn no_user_data(tsn: u32) -> ErrorCauseNoUserData {
+        ErrorCause {
+            code: NO_USER_DATA,
+            raw: Bytes::copy_from_slice(&tsn.to_be_bytes()),
+        }
+    }
+
     pub(crate) fn unmarshal(buf: &Bytes) -> Result<Self> {
         if buf.len() < ERROR_CAUSE_HEADER_LENGTH {
             return Err(Error::ErrErrorCauseTooSmall);

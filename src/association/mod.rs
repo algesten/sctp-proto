@@ -1,6 +1,7 @@
 use crate::association::state::{AckMode, AckState, AssociationState};
 use crate::association::stats::AssociationStats;
 use crate::chunk::Chunk;
+use crate::chunk::ErrorCause;
 use crate::chunk::ErrorCauseUnrecognizedChunkType;
 use crate::chunk::USER_INITIATED_ABORT;
 use crate::chunk::chunk_abort::ChunkAbort;
@@ -824,10 +825,12 @@ impl Association {
 
                     if let Err(err) = self.handle_inbound(pkt, transmit.now) {
                         error!("handle_inbound got err: {}", err);
-                        if err == Error::ErrReceiveBufferExhausted {
-                            self.abort_receive_capacity();
-                        } else {
-                            let _ = self.close();
+                        match err {
+                            Error::ErrReceiveBufferExhausted => self.abort_receive_capacity(),
+                            Error::ErrChunkPayloadNoUserData(tsn) => self.abort_no_user_data(tsn),
+                            _ => {
+                                let _ = self.close();
+                            }
                         }
                     }
                 } else {
@@ -860,6 +863,17 @@ impl Association {
                 code: crate::chunk::OUT_OF_RESOURCE,
                 raw: Bytes::new(),
             }],
+        };
+        self.control_queue
+            .push_back(self.create_packet(vec![Box::new(abort)]));
+    }
+
+    /// Aborts with the "No User Data" cause and the TSN of the empty DATA
+    /// chunk, RFC 9260 sections 6.2 and 3.3.10.9.
+    fn abort_no_user_data(&mut self, tsn: u32) {
+        let _ = self.close_with_reason(AssociationError::TransportError);
+        let abort = ChunkAbort {
+            error_causes: vec![ErrorCause::no_user_data(tsn)],
         };
         self.control_queue
             .push_back(self.create_packet(vec![Box::new(abort)]));
@@ -2421,6 +2435,24 @@ impl Association {
         Ok(())
     }
 
+    /// RFC 9260 section 3.3.1 forbids a DATA chunk with no user data, so it is
+    /// never stored. In the states that receive DATA, section 6.2 answers it
+    /// with an ABORT. In any other state, section 6 discards it.
+    fn handle_data_without_user_data(&mut self, tsn: u32) -> Result<Vec<Packet>> {
+        match self.state() {
+            AssociationState::Established
+            | AssociationState::ShutdownPending
+            | AssociationState::ShutdownSent => Err(Error::ErrChunkPayloadNoUserData(tsn)),
+            state => {
+                debug!(
+                    "[{}] discard DATA without user data tsn={} in state '{}'",
+                    self.side, tsn, state
+                );
+                Ok(vec![])
+            }
+        }
+    }
+
     fn handle_data(&mut self, d: &ChunkPayloadData) -> Result<Vec<Packet>> {
         trace!(
             "[{}] DATA: tsn={} immediateSack={} len={}",
@@ -2430,6 +2462,10 @@ impl Association {
             d.user_data.len()
         );
         self.stats.inc_datas();
+
+        if d.user_data.is_empty() {
+            return self.handle_data_without_user_data(d.tsn);
+        }
 
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
         let mut stream_handle_data = false;

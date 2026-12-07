@@ -205,6 +205,8 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) unordered: VecDeque<Chunks>,
     pub(crate) unordered_chunks: Vec<ChunkPayloadData>,
     pub(crate) n_bytes: usize,
+    /// Number of chunks held.
+    pub(crate) n_chunks: usize,
     pub(crate) max_message_size: u32,
 }
 
@@ -222,6 +224,7 @@ impl ReassemblyQueue {
             unordered: VecDeque::new(),
             unordered_chunks: vec![],
             n_bytes: 0,
+            n_chunks: 0,
             max_message_size,
         }
     }
@@ -241,6 +244,7 @@ impl ReassemblyQueue {
             // First, insert into unordered_chunks array
             //atomic.AddUint64(&r.n_bytes, uint64(len(chunk.userData)))
             self.n_bytes += chunk.user_data.len();
+            self.n_chunks += 1;
             self.unordered_chunks.push(chunk);
             sort_chunks_by_tsn(&mut self.unordered_chunks);
 
@@ -269,7 +273,10 @@ impl ReassemblyQueue {
             // Check if a chunkSet with the SSN already exists
             for s in &mut self.ordered {
                 if s.ssn == chunk.stream_sequence_number {
-                    return Ok(s.push(chunk));
+                    let held = s.chunks.len();
+                    let complete = s.push(chunk);
+                    self.n_chunks += s.chunks.len() - held;
+                    return Ok(complete);
                 }
             }
 
@@ -277,6 +284,7 @@ impl ReassemblyQueue {
             let mut cset = Chunks::new(chunk.stream_sequence_number, chunk.payload_type, vec![]);
             let unordered = chunk.unordered;
             let ok = cset.push(chunk);
+            self.n_chunks += 1;
             self.ordered.push_back(cset);
             if !unordered {
                 sort_chunks_by_ssn(self.ordered.make_contiguous());
@@ -451,6 +459,7 @@ impl ReassemblyQueue {
         };
 
         self.subtract_num_bytes(chunks.len());
+        self.subtract_num_chunks(chunks.chunks.len());
 
         Some(chunks)
     }
@@ -466,6 +475,13 @@ impl ReassemblyQueue {
                 n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
             });
         self.subtract_num_bytes(num_bytes);
+        let num_chunks = self
+            .ordered
+            .iter()
+            .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
+            .map(|s| s.chunks.len())
+            .sum();
+        self.subtract_num_chunks(num_chunks);
 
         self.ordered
             .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
@@ -519,6 +535,13 @@ impl ReassemblyQueue {
             .map(|chunk| chunk.user_data.len())
             .sum();
         self.subtract_num_bytes(num_bytes);
+        let num_chunks = self
+            .ordered
+            .iter()
+            .filter(is_abandoned_partial)
+            .map(|chunks| chunks.chunks.len())
+            .sum();
+        self.subtract_num_chunks(num_chunks);
         self.ordered.retain(|chunks| {
             !sna16lte(chunks.ssn, last_ssn)
                 || chunks.is_complete()
@@ -615,6 +638,7 @@ impl ReassemblyQueue {
             for i in 0..(last_idx + 1) as usize {
                 self.subtract_num_bytes(self.unordered_chunks[i].user_data.len());
             }
+            self.subtract_num_chunks((last_idx + 1) as usize);
             self.unordered_chunks.drain(..(last_idx + 1) as usize);
         }
     }
@@ -629,5 +653,13 @@ impl ReassemblyQueue {
 
     pub(crate) fn get_num_bytes(&self) -> usize {
         self.n_bytes
+    }
+
+    fn subtract_num_chunks(&mut self, n_chunks: usize) {
+        self.n_chunks = self.n_chunks.saturating_sub(n_chunks);
+    }
+
+    pub(crate) fn get_num_chunks(&self) -> usize {
+        self.n_chunks
     }
 }

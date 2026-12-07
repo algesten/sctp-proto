@@ -749,6 +749,10 @@ impl StreamState {
         // No lock is required as it reads the size with atomic load function.
         self.reassembly_queue.get_num_bytes()
     }
+
+    pub(crate) fn get_num_chunks_in_reassembly_queue(&self) -> usize {
+        self.reassembly_queue.get_num_chunks()
+    }
 }
 
 #[cfg(test)]

@@ -1343,3 +1343,47 @@ fn test_payload_queue_keeps_tsn_order_whatever_the_arrival_order() {
     assert!(!received.push(make_payload(first, 1), first.wrapping_sub(1)));
     assert_eq!(received.sorted.len(), 8);
 }
+
+#[test]
+fn test_reassembly_queue_counts_chunks() -> Result<()> {
+    let mut rq = ReassemblyQueue::new(0, 65536);
+    let chunk = |tsn: u32, ssn: u16, unordered: bool, first: bool, last: bool| ChunkPayloadData {
+        tsn,
+        stream_sequence_number: ssn,
+        unordered,
+        beginning_fragment: first,
+        ending_fragment: last,
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    };
+
+    // An ordered message in two chunks, read back.
+    rq.push(chunk(1, 0, false, true, false))?;
+    rq.push(chunk(2, 0, false, false, true))?;
+    assert_eq!(rq.get_num_chunks(), 2);
+    assert!(rq.read().is_some());
+    assert_eq!(rq.get_num_chunks(), 0);
+
+    // An ordered message that never completes, then abandoned.
+    rq.push(chunk(3, 1, false, true, false))?;
+    rq.push(chunk(4, 1, false, false, false))?;
+    assert_eq!(rq.get_num_chunks(), 2);
+    rq.forward_tsn_for_ordered(1);
+    assert_eq!(rq.get_num_chunks(), 0);
+
+    // An unordered message, read back.
+    rq.push(chunk(5, 0, true, true, false))?;
+    rq.push(chunk(6, 0, true, false, true))?;
+    assert_eq!(rq.get_num_chunks(), 2);
+    assert!(rq.read().is_some());
+    assert_eq!(rq.get_num_chunks(), 0);
+
+    // Unordered chunks that never complete, then abandoned.
+    rq.push(chunk(7, 0, true, true, false))?;
+    rq.push(chunk(8, 0, true, false, false))?;
+    assert_eq!(rq.get_num_chunks(), 2);
+    rq.forward_tsn_for_unordered(8);
+    assert_eq!(rq.get_num_chunks(), 0);
+    assert_eq!(rq.get_num_bytes(), 0);
+    Ok(())
+}

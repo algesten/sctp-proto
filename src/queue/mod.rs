@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod queue_test;
+pub(crate) mod queue_test;
 
 pub(crate) mod outbound_queue;
 pub(crate) mod payload_queue;

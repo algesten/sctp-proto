@@ -34,7 +34,7 @@ use crate::queue::outbound_queue::OutboundQueue;
 use crate::queue::payload_queue::PayloadQueue;
 use crate::queue::reassembly_queue::ReassemblyQueue;
 use crate::shared::{AssociationEventInner, AssociationId, EndpointEvent, EndpointEventInner};
-use crate::util::{get_padding_size, sna16lt, sna32gt, sna32gte, sna32lt, sna32lte};
+use crate::util::{get_padding_size, sna16lt, sna16lte, sna32gt, sna32gte, sna32lt, sna32lte};
 use crate::{AssociationEvent, Payload, Side, Transmit};
 use stream::DataChannelStats;
 use stream::{ReliabilityType, Stream, StreamEvent, StreamId, StreamResetError, StreamState};
@@ -245,7 +245,7 @@ pub struct Association {
     /// DATA received above an InProgress reset boundary. A copy is retained
     /// after cumulative TSN processing removes it from `payload_queue`, so it
     /// can remain withheld until the old stream generation is drained.
-    deferred_reset_data: FxHashMap<u32, ChunkPayloadData>,
+    deferred_reset_data: DeferredResetData,
     max_completed_reconfig_rsn: Option<u32>,
     /// Re-configuration Request Sequence Number most recently accepted from
     /// the peer, initialized to the peer's initial TSN minus one.
@@ -360,7 +360,7 @@ impl Default for Association {
             active_reconfig: None,
             pending_reset_streams: VecDeque::default(),
             reconfig_requests: FxHashMap::default(),
-            deferred_reset_data: FxHashMap::default(),
+            deferred_reset_data: DeferredResetData::default(),
             max_completed_reconfig_rsn: None,
             peer_last_reconfig_rsn: 0,
             peer_reconfig_rsn_initialized: false,
@@ -2241,58 +2241,11 @@ impl Association {
         generation_boundary: Option<u32>,
         kind: DeferredForwardTsnKind,
     ) {
-        let mut chunks: Vec<ChunkPayloadData> = self
-            .deferred_reset_data
-            .values()
-            .filter(|chunk| {
-                chunk.stream_identifier == stream_identifier
-                    && self
-                        .deferred_generation_bounds(stream_identifier, chunk.tsn)
-                        .is_some_and(|(_, upper)| upper == generation_boundary)
-            })
-            .cloned()
-            .collect();
-        if chunks.is_empty() {
-            return;
-        }
-
-        chunks.sort_unstable_by_key(|chunk| {
-            self.deferred_generation_bounds(stream_identifier, chunk.tsn)
-                .map(|(lower, _)| chunk.tsn.wrapping_sub(lower))
-                .unwrap_or_default()
-        });
-        let targeted_tsns: FxHashSet<u32> = chunks.iter().map(|chunk| chunk.tsn).collect();
-
-        let mut queue = ReassemblyQueue::new(stream_identifier, self.max_receive_message_size);
-        for chunk in chunks {
-            // These chunks were validated before being retained. If rebuilding
-            // their generation unexpectedly fails, keep the data conservatively.
-            if queue.push(chunk).is_err() {
-                return;
-            }
-        }
-        match kind {
-            DeferredForwardTsnKind::Ordered {
-                last_ssn,
-                new_cumulative_tsn,
-            } => {
-                queue.forward_tsn_for_ordered_bounded(last_ssn, new_cumulative_tsn);
-            }
-            DeferredForwardTsnKind::Unordered { new_cumulative_tsn } => {
-                queue.forward_tsn_for_unordered(new_cumulative_tsn);
-            }
-        }
-
-        let retained_tsns: FxHashSet<u32> = queue
-            .ordered
-            .iter()
-            .chain(&queue.unordered)
-            .flat_map(|chunks| chunks.chunks.iter())
-            .chain(queue.unordered_chunks.iter())
-            .map(|chunk| chunk.tsn)
-            .collect();
+        let (retiring, requests) = (&self.retiring_streams, &self.reconfig_requests);
         self.deferred_reset_data
-            .retain(|tsn, _| !targeted_tsns.contains(tsn) || retained_tsns.contains(tsn));
+            .forward(stream_identifier, generation_boundary, kind, |stream| {
+                Self::reset_boundaries(retiring, requests, stream)
+            });
     }
 
     fn deliver_deferred_reset_data(&mut self, d: &ChunkPayloadData) -> Result<()> {
@@ -2341,19 +2294,21 @@ impl Association {
         Ok(())
     }
 
-    fn deferred_generation_bounds(
-        &self,
+    /// Where the generations of a stream begin, oldest first. Every reset of
+    /// the stream that is not finished yet adds one boundary, the last TSN
+    /// the peer used before that reset.
+    fn reset_boundaries(
+        retiring_streams: &FxHashMap<StreamId, VecDeque<u32>>,
+        reconfig_requests: &FxHashMap<u32, ParamOutgoingResetRequest>,
         stream_identifier: StreamId,
-        tsn: u32,
-    ) -> Option<(u32, Option<u32>)> {
-        let retirement_boundaries = self.retiring_streams.get(&stream_identifier);
-        let pending_boundary = self
-            .reconfig_requests
+    ) -> Vec<u32> {
+        let pending_boundary = reconfig_requests
             .values()
             .find(|request| Self::reset_request_affects_stream(request, stream_identifier))
             .map(|request| request.sender_last_tsn);
 
-        let mut boundaries: Vec<u32> = retirement_boundaries
+        let mut boundaries: Vec<u32> = retiring_streams
+            .get(&stream_identifier)
             .into_iter()
             .flat_map(|boundaries| boundaries.iter().copied())
             .collect();
@@ -2362,42 +2317,23 @@ impl Association {
                 boundaries.push(pending_boundary);
             }
         }
-
-        let mut lower = *boundaries.first()?;
-        for upper in boundaries.into_iter().skip(1) {
-            if sna32lte(tsn, upper) {
-                return Some((lower, Some(upper)));
-            }
-            lower = upper;
-        }
-        Some((lower, None))
+        boundaries
     }
 
-    fn validate_deferred_reset_data(&self, d: &ChunkPayloadData) -> Result<()> {
-        let Some((lower, upper)) = self.deferred_generation_bounds(d.stream_identifier, d.tsn)
-        else {
-            return Ok(());
-        };
-
-        let mut chunks: Vec<ChunkPayloadData> = self
-            .deferred_reset_data
-            .values()
-            .filter(|chunk| {
-                chunk.stream_identifier == d.stream_identifier
-                    && sna32gt(chunk.tsn, lower)
-                    && upper.is_none_or(|upper| sna32lte(chunk.tsn, upper))
-            })
-            .cloned()
-            .collect();
-        chunks.sort_unstable_by_key(|chunk| chunk.tsn.wrapping_sub(lower));
-
-        let mut validation_queue =
-            ReassemblyQueue::new(d.stream_identifier, self.max_receive_message_size);
-        for chunk in chunks {
-            validation_queue.push(chunk)?;
-        }
-        validation_queue.push(d.clone())?;
-        Ok(())
+    /// Check that `d` can wait behind the reset of its stream. Held DATA is
+    /// later handed to the reassembly queue of a new stream, possibly while
+    /// the application reads. A chunk that this queue would refuse is refused
+    /// here, where it can still be reported to the peer.
+    ///
+    /// A peer can make this run once for every chunk the receive window
+    /// admits, so it must not go through all held DATA each time.
+    fn validate_deferred_reset_data(&mut self, d: &ChunkPayloadData) -> Result<()> {
+        let (retiring, requests) = (&self.retiring_streams, &self.reconfig_requests);
+        self.deferred_reset_data.validate(
+            d,
+            |stream| Self::reset_boundaries(retiring, requests, stream),
+            self.max_receive_message_size as usize,
+        )
     }
 
     fn release_deferred_reset_data(&mut self) -> Result<()> {
@@ -2483,7 +2419,7 @@ impl Association {
         if defer_stream_data {
             self.validate_deferred_reset_data(d)?;
             if self.payload_queue.push(d.clone(), self.peer_last_tsn) {
-                self.deferred_reset_data.insert(d.tsn, d.clone());
+                self.deferred_reset_data.insert(d.clone());
             }
         } else if stream_handle_data {
             if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
@@ -3503,9 +3439,7 @@ impl Association {
         for s in self.streams.values() {
             bytes_queued += s.get_num_bytes_in_reassembly_queue() as u32;
         }
-        for chunk in self.deferred_reset_data.values() {
-            bytes_queued += chunk.user_data.len() as u32;
-        }
+        bytes_queued += self.deferred_reset_data.n_bytes as u32;
 
         self.max_receive_buffer_size.saturating_sub(bytes_queued)
     }
@@ -4490,4 +4424,483 @@ impl Association {
             //.map_or(true, |(timer, _)| timer == Timer::Idle)
             .is_none()
     }
+}
+
+/// DATA of the next generation of a stream that has to wait for the current
+/// one. Either the reset of the stream is still waiting for older TSNs, which
+/// RFC 6525 calls deferred reset processing, or the application has not read
+/// everything from before the reset. The chunks wait here, by TSN.
+///
+/// When their turn comes they are pushed into the reassembly queue of a new
+/// stream. That can happen while the application reads and must not fail, and
+/// the one thing such a queue refuses is a message above its size limit. So a
+/// chunk is held only if its message stays within that limit.
+///
+/// The peer decides how many chunks wait here, so checking one more must not
+/// mean looking at all of them. `sizes` keeps the size of every held message
+/// for that.
+///
+/// Reading goes straight to the map of chunks. Writing goes through the
+/// methods below, which keep the sizes in step.
+#[derive(Default, Debug)]
+struct DeferredResetData {
+    chunks: FxHashMap<u32, ChunkPayloadData>,
+    /// User data bytes in `chunks`. They count against the receive window.
+    n_bytes: usize,
+    /// How large the held messages are, for each stream that has some.
+    sizes: FxHashMap<StreamId, HeldSizes>,
+    /// `sizes` is out of date and is computed again before its next use.
+    /// Chunks leave in bulk, when a reset moves on or a stream is stopped,
+    /// and that is not tracked chunk by chunk.
+    stale: bool,
+}
+
+/// How large the messages held for one stream are.
+#[derive(Default, Debug, Clone, PartialEq)]
+struct HeldSizes {
+    /// The reset boundaries of the stream that the sizes were computed for,
+    /// oldest first. Generation `i` ends at `boundaries[i + 1]`, if there is one.
+    boundaries: Vec<u32>,
+    /// The ordered messages, by generation and SSN.
+    ordered: FxHashMap<(usize, u16), HeldMessage>,
+    /// The ordered messages that are still incomplete, with their first TSN.
+    partial: FxHashMap<(usize, u16), u32>,
+    /// Fragments of one message at consecutive TSNs form a run. A run is
+    /// stored under its first and under its last TSN, so that a new fragment
+    /// finds the runs right next to it.
+    runs: FxHashMap<u32, HeldRun>,
+    /// The first TSNs of the unordered runs that are only a piece of a
+    /// message. Those are what a Forward-TSN can abandon.
+    loose: FxHashSet<u32>,
+}
+
+/// The size of an ordered message, its lowest and highest TSN, and all its
+/// TSNs.
+#[derive(Debug, Clone, PartialEq)]
+struct HeldMessage {
+    bytes: usize,
+    first: u32,
+    last: u32,
+    tsns: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeldRun {
+    /// Under the first TSN of the run this is its last TSN, and vice versa.
+    other_end: u32,
+    bytes: usize,
+    /// The fragments of this unordered run look like one message or a piece
+    /// of one. None begins a message after the first, and none ends one
+    /// before the last.
+    plain: bool,
+}
+
+impl core::ops::Deref for DeferredResetData {
+    type Target = FxHashMap<u32, ChunkPayloadData>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.chunks
+    }
+}
+
+impl DeferredResetData {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether `d` may be held. Its message must stay within `limit`, the
+    /// largest message a reassembly queue takes. `boundaries_of` lists the
+    /// reset boundaries of a stream, oldest first.
+    fn validate(
+        &mut self,
+        d: &ChunkPayloadData,
+        boundaries_of: impl Fn(StreamId) -> Vec<u32>,
+        limit: usize,
+    ) -> Result<()> {
+        self.settle(d.stream_identifier, boundaries_of);
+        let sizes = &self.sizes[&d.stream_identifier];
+        if sizes.message_size(d, &self.chunks) <= limit {
+            Ok(())
+        } else {
+            Err(Error::ErrInboundPacketTooLarge)
+        }
+    }
+
+    /// Hold `d`, which `validate` has just accepted.
+    fn insert(&mut self, d: ChunkPayloadData) {
+        let (tsn, stream) = (d.tsn, d.stream_identifier);
+        self.n_bytes += d.user_data.len();
+        if let Some(replaced) = self.chunks.insert(tsn, d) {
+            self.n_bytes -= replaced.user_data.len();
+            self.stale = true;
+        }
+        match (self.sizes.get_mut(&stream), self.chunks.get(&tsn)) {
+            (Some(sizes), Some(d)) if !self.stale => sizes.add(d, &self.chunks),
+            _ => self.stale = true,
+        }
+    }
+
+    fn remove(&mut self, tsn: &u32) -> Option<ChunkPayloadData> {
+        let chunk = self.chunks.remove(tsn)?;
+        self.n_bytes -= chunk.user_data.len();
+        self.stale = true;
+        Some(chunk)
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&u32, &mut ChunkPayloadData) -> bool) {
+        self.chunks.retain(keep);
+        self.n_bytes = self
+            .chunks
+            .values()
+            .map(|chunk| chunk.user_data.len())
+            .sum();
+        self.stale = true;
+    }
+
+    /// Drop what a Forward-TSN abandons in one generation of a stream, the
+    /// generation that ends at `generation_boundary`. The reassembly queue of
+    /// that generation would drop this DATA too, once it exists. Doing it now
+    /// gives the space back to the receive window earlier.
+    fn forward(
+        &mut self,
+        stream: StreamId,
+        generation_boundary: Option<u32>,
+        kind: DeferredForwardTsnKind,
+        boundaries_of: impl Fn(StreamId) -> Vec<u32>,
+    ) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        self.settle(stream, boundaries_of);
+        let Some(sizes) = self.sizes.get_mut(&stream) else {
+            return;
+        };
+        let Some(generation) = sizes.generation_ending_at(generation_boundary) else {
+            return;
+        };
+        let abandoned = match kind {
+            DeferredForwardTsnKind::Ordered {
+                last_ssn,
+                new_cumulative_tsn,
+            } => sizes.abandon_ordered(generation, last_ssn, new_cumulative_tsn, &self.chunks),
+            DeferredForwardTsnKind::Unordered { new_cumulative_tsn } => {
+                sizes.abandon_unordered(generation, new_cumulative_tsn, &self.chunks)
+            }
+        };
+        for tsn in abandoned {
+            if let Some(chunk) = self.chunks.remove(&tsn) {
+                self.n_bytes -= chunk.user_data.len();
+            }
+        }
+    }
+
+    /// Make the sizes of `stream` current.
+    ///
+    /// Usually they are. They are not when chunks have left, or when the
+    /// stream has other reset boundaries than the sizes were computed for.
+    /// Then a reset has taken a step or a stream was stopped. One reset can
+    /// concern every stream, so the sizes of all streams are computed again,
+    /// in one pass over the held chunks.
+    fn settle(&mut self, stream: StreamId, boundaries_of: impl Fn(StreamId) -> Vec<u32>) {
+        let new = |stream| HeldSizes {
+            boundaries: boundaries_of(stream),
+            ..Default::default()
+        };
+        let moved = |known: &HeldSizes| known.boundaries != boundaries_of(stream);
+        if self.stale || self.sizes.get(&stream).is_some_and(moved) {
+            self.stale = false;
+            self.sizes.clear();
+            for chunk in self.chunks.values() {
+                let stream = chunk.stream_identifier;
+                self.sizes
+                    .entry(stream)
+                    .or_insert_with(|| new(stream))
+                    .add(chunk, &self.chunks);
+            }
+        }
+        // A stream without sizes holds nothing.
+        self.sizes.entry(stream).or_insert_with(|| new(stream));
+    }
+}
+
+impl HeldSizes {
+    /// The generation that `tsn` falls into. That is the first one that ends
+    /// at or after it, or else the newest one.
+    fn generation(&self, tsn: u32) -> Option<usize> {
+        let upper = self.boundaries.get(1..)?;
+        let ended = upper.iter().position(|upper| sna32lte(tsn, *upper));
+        Some(ended.unwrap_or(upper.len()))
+    }
+
+    /// The generation that ends at `boundary`, or the newest one for `None`.
+    fn generation_ending_at(&self, boundary: Option<u32>) -> Option<usize> {
+        let upper = self.boundaries.get(1..)?;
+        match boundary {
+            Some(boundary) => upper.iter().position(|upper| *upper == boundary),
+            None => Some(upper.len()),
+        }
+    }
+
+    /// The runs that the fragment `d` continues. One may end right before
+    /// its TSN and one may start right after it. Also whether an unordered
+    /// `d` leaves them looking like one message.
+    ///
+    /// Ordered fragments say which message they belong to, so they continue
+    /// a run of their own SSN. Unordered fragments do not. There, neighbours
+    /// count as one message unless the earlier one ends a message and the
+    /// later one begins one. A reassembly queue never adds up more than that.
+    fn joined(
+        &self,
+        d: &ChunkPayloadData,
+        chunks: &FxHashMap<u32, ChunkPayloadData>,
+    ) -> (Option<HeldRun>, Option<HeldRun>, bool) {
+        let generation = self.generation(d.tsn);
+        let mut plain = true;
+        let mut side = |tsn: u32, before: bool| {
+            let (run, other) = (*self.runs.get(&tsn)?, chunks.get(&tsn)?);
+            if self.generation(tsn) != generation || other.unordered != d.unordered {
+                return None;
+            }
+            if !d.unordered {
+                return (other.stream_sequence_number == d.stream_sequence_number).then_some(run);
+            }
+            let (earlier, later) = if before { (other, d) } else { (d, other) };
+            if earlier.ending_fragment && later.beginning_fragment {
+                return None;
+            }
+            plain &= run.plain && !earlier.ending_fragment && !later.beginning_fragment;
+            Some(run)
+        };
+        let before = side(d.tsn.wrapping_sub(1), true);
+        let after = side(d.tsn.wrapping_add(1), false);
+        (before, after, plain)
+    }
+
+    /// How large the message of `d` gets when `d` is added to what is held.
+    fn message_size(
+        &self,
+        d: &ChunkPayloadData,
+        chunks: &FxHashMap<u32, ChunkPayloadData>,
+    ) -> usize {
+        let held = if d.unordered {
+            let (before, after, _) = self.joined(d, chunks);
+            before.map_or(0, |run| run.bytes) + after.map_or(0, |run| run.bytes)
+        } else if is_behind_first_ssn(d.stream_sequence_number) {
+            0
+        } else {
+            self.generation(d.tsn)
+                .and_then(|generation| self.ordered.get(&(generation, d.stream_sequence_number)))
+                .map_or(0, |message| message.bytes)
+        };
+        held + d.user_data.len()
+    }
+
+    /// Count a chunk that is in `chunks`.
+    fn add(&mut self, d: &ChunkPayloadData, chunks: &FxHashMap<u32, ChunkPayloadData>) {
+        let Some(generation) = self.generation(d.tsn) else {
+            return;
+        };
+        if !d.unordered && is_behind_first_ssn(d.stream_sequence_number) {
+            return;
+        }
+
+        // Merge the chunk with the runs next to it.
+        let (before, after, plain) = self.joined(d, chunks);
+        let mut bytes = d.user_data.len();
+        let (mut first, mut last) = (d.tsn, d.tsn);
+        if let Some(run) = before {
+            self.runs.remove(&d.tsn.wrapping_sub(1));
+            first = run.other_end;
+            bytes += run.bytes;
+        }
+        if let Some(run) = after {
+            self.runs.remove(&d.tsn.wrapping_add(1));
+            self.loose.remove(&d.tsn.wrapping_add(1));
+            last = run.other_end;
+            bytes += run.bytes;
+        }
+        self.set_run(first, last, bytes, plain, chunks);
+        if d.unordered {
+            return;
+        }
+
+        let lower = self.boundaries[generation];
+        let key = (generation, d.stream_sequence_number);
+        let message = self.ordered.entry(key).or_insert(HeldMessage {
+            bytes: 0,
+            first: d.tsn,
+            last: d.tsn,
+            tsns: vec![],
+        });
+        message.bytes += d.user_data.len();
+        message.tsns.push(d.tsn);
+        // TSNs wrap around. Within a generation they are in the order of
+        // their distance from its boundary.
+        let at = d.tsn.wrapping_sub(lower);
+        if at < message.first.wrapping_sub(lower) {
+            message.first = d.tsn;
+        }
+        if at > message.last.wrapping_sub(lower) {
+            message.last = d.tsn;
+        }
+
+        // A complete message is one run from a beginning to an ending
+        // fragment.
+        let (first, last) = (message.first, message.last);
+        let complete = self.run_from(first) == last
+            && chunks
+                .get(&first)
+                .is_some_and(|chunk| chunk.beginning_fragment)
+            && chunks.get(&last).is_some_and(|chunk| chunk.ending_fragment);
+        if complete {
+            self.partial.remove(&key);
+        } else {
+            self.partial.insert(key, first);
+        }
+    }
+
+    /// Store a run under both of its ends.
+    fn set_run(
+        &mut self,
+        first: u32,
+        last: u32,
+        bytes: usize,
+        plain: bool,
+        chunks: &FxHashMap<u32, ChunkPayloadData>,
+    ) {
+        for (end, other_end) in [(first, last), (last, first)] {
+            let run = HeldRun {
+                other_end,
+                bytes,
+                plain,
+            };
+            self.runs.insert(end, run);
+        }
+
+        // A whole unordered message is safe from a Forward-TSN. So is a run
+        // that does not look like a message, because nothing is assumed
+        // about it.
+        let (head, tail) = (chunks.get(&first), chunks.get(&last));
+        let whole = head.is_some_and(|chunk| chunk.beginning_fragment)
+            && tail.is_some_and(|chunk| chunk.ending_fragment);
+        if head.is_some_and(|chunk| chunk.unordered) && plain && !whole {
+            self.loose.insert(first);
+        } else {
+            self.loose.remove(&first);
+        }
+    }
+
+    /// The last TSN of the run that starts at `first`.
+    fn run_from(&self, first: u32) -> u32 {
+        self.runs.get(&first).map_or(first, |run| run.other_end)
+    }
+
+    /// Whether an incomplete ordered message can no longer complete because
+    /// the peer has given up a TSN it needs, one at or before `tsn`. That is
+    /// the TSN before its first fragment, the first gap inside it, or the TSN
+    /// after its last fragment.
+    fn is_missing_tsn_at_or_before(
+        &self,
+        key: &(usize, u16),
+        tsn: u32,
+        chunks: &FxHashMap<u32, ChunkPayloadData>,
+    ) -> bool {
+        let Some(message) = self.ordered.get(key) else {
+            return false;
+        };
+        let (head, tail) = (chunks.get(&message.first), chunks.get(&message.last));
+        let solid = self.run_from(message.first);
+        (head.is_some_and(|chunk| !chunk.beginning_fragment)
+            && sna32lte(message.first.wrapping_sub(1), tsn))
+            || (solid != message.last && sna32lte(solid.wrapping_add(1), tsn))
+            || (tail.is_some_and(|chunk| !chunk.ending_fragment)
+                && sna32lte(message.last.wrapping_add(1), tsn))
+    }
+
+    /// Forget the ordered messages of a generation that a Forward-TSN
+    /// abandons. Those are the incomplete ones up to `last_ssn` that need a
+    /// TSN at or before `tsn`. Returns the TSNs of their chunks.
+    ///
+    /// One Forward-TSN can name a stream many times, and each time this looks
+    /// at every incomplete message. The first TSN settles most of them, as a
+    /// message that starts after `tsn + 1` needs no TSN up to `tsn`.
+    fn abandon_ordered(
+        &mut self,
+        generation: usize,
+        last_ssn: u16,
+        tsn: u32,
+        chunks: &FxHashMap<u32, ChunkPayloadData>,
+    ) -> Vec<u32> {
+        let abandoned: Vec<(usize, u16)> = self
+            .partial
+            .iter()
+            .filter(|((of, ssn), first)| {
+                *of == generation
+                    && sna16lte(*ssn, last_ssn)
+                    && sna32lte(first.wrapping_sub(1), tsn)
+            })
+            .map(|(key, _)| *key)
+            .filter(|key| self.is_missing_tsn_at_or_before(key, tsn, chunks))
+            .collect();
+
+        let mut tsns = vec![];
+        for key in abandoned {
+            self.partial.remove(&key);
+            if let Some(message) = self.ordered.remove(&key) {
+                tsns.extend(message.tsns);
+            }
+        }
+        for tsn in &tsns {
+            self.runs.remove(tsn);
+        }
+        tsns
+    }
+
+    /// Forget the unordered fragments of a generation that a Forward-TSN
+    /// abandons, the ones at or before `tsn` in a run that is only a piece of
+    /// a message. Returns their TSNs. The rest of such a run stays as a
+    /// shorter run. Each call looks at every such run of the stream.
+    fn abandon_unordered(
+        &mut self,
+        generation: usize,
+        tsn: u32,
+        chunks: &FxHashMap<u32, ChunkPayloadData>,
+    ) -> Vec<u32> {
+        let abandoned: Vec<u32> = self
+            .loose
+            .iter()
+            .copied()
+            .filter(|first| sna32lte(*first, tsn) && self.generation(*first) == Some(generation))
+            .collect();
+
+        let mut tsns = vec![];
+        for first in abandoned {
+            self.loose.remove(&first);
+            let Some(run) = self.runs.remove(&first) else {
+                continue;
+            };
+            self.runs.remove(&run.other_end);
+            let (mut at, mut bytes) = (first, run.bytes);
+            while let Some(chunk) = chunks.get(&at) {
+                tsns.push(at);
+                bytes -= chunk.user_data.len();
+                if at == run.other_end {
+                    break;
+                }
+                at = at.wrapping_add(1);
+                if sna32gt(at, tsn) {
+                    self.set_run(at, run.other_end, bytes, true, chunks);
+                    break;
+                }
+            }
+        }
+        tsns
+    }
+}
+
+/// A new stream starts at SSN 0. Its reassembly queue still checks the size
+/// of an ordered chunk with an SSN before that, and then ignores the chunk.
+/// So such a chunk is checked on its own and belongs to no held message.
+fn is_behind_first_ssn(ssn: u16) -> bool {
+    sna16lt(ssn, 0)
 }

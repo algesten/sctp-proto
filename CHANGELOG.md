@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Abort the association on DATA chunks without user data #88
+
 # 0.11.0
 
   * Pass the current time to `Endpoint::connect` (breaking) #83

@@ -5996,15 +5996,69 @@ fn forward_only_marker_ack_does_not_reset_peer_errors() {
 const NO_USER_DATA_PEER_TAG: u32 = 0x0bad_c0de;
 const NO_USER_DATA_CUMULATIVE_TSN: u32 = 99;
 
-fn no_user_data_association(state: AssociationState) -> Association {
-    let mut a = create_association(TransportConfig::default());
-    // Skip the handshake: drop the INIT a new client queues and install what
-    // the handshake would have negotiated.
-    a.control_queue.clear();
-    a.peer_verification_tag = NO_USER_DATA_PEER_TAG;
-    a.peer_last_tsn = NO_USER_DATA_CUMULATIVE_TSN;
-    a.set_state(state);
-    a
+#[test]
+fn test_data_without_user_data_is_answered_with_abort_no_user_data() -> Result<()> {
+    let cumulative = NO_USER_DATA_CUMULATIVE_TSN;
+    // The states that receive DATA, RFC 9260 section 6.
+    for state in [
+        AssociationState::Established,
+        AssociationState::ShutdownPending,
+        AssociationState::ShutdownSent,
+    ] {
+        // The next expected TSN, one behind a gap, a duplicate of the
+        // cumulative TSN, and one on the far side of the TSN wrap.
+        for tsn in [cumulative + 1, cumulative + 2, cumulative, u32::MAX] {
+            let chunk = no_user_data_chunk(tsn);
+            assert_eq!(
+                chunk.marshal()?[2..4],
+                [0, 16],
+                "the Length field of a DATA chunk with no user data is 16"
+            );
+
+            let mut a = no_user_data_association(state);
+            no_user_data_datagram(&mut a, vec![chunk])?;
+
+            assert_eq!(
+                stored_data_chunks(&a),
+                0,
+                "RFC 9260 section 3.3.1: L MUST be greater than 0, \
+                 so a DATA chunk with no user data is never stored ({state}, tsn={tsn})"
+            );
+            assert_eq!(
+                a.peer_last_tsn, cumulative,
+                "a DATA chunk with no user data must not move the cumulative TSN ({state})"
+            );
+
+            let packets = a.gather_outbound(Instant::now()).0;
+            assert_eq!(
+                packets.len(),
+                1,
+                "RFC 9260 section 6.2: one ABORT answers a DATA chunk with \
+                 no user data ({state}, tsn={tsn})"
+            );
+            assert_eq!(
+                outbound_chunk_bytes(&packets[0])?,
+                abort_no_user_data_bytes(tsn),
+                "RFC 9260 sections 6.2 and 3.3.10.9: ABORT with one \"No User Data\" \
+                 cause carrying the TSN of the offending chunk ({state}, tsn={tsn})"
+            );
+
+            assert!(
+                a.is_closed(),
+                "RFC 9260 section 3.3.7: sending ABORT closes the association ({state})"
+            );
+            assert!(
+                core::iter::from_fn(|| a.poll()).any(|event| matches!(
+                    event,
+                    Event::AssociationLost {
+                        reason: AssociationError::TransportError
+                    }
+                )),
+                "the embedder learns that the peer violated the protocol ({state})"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// An unordered middle fragment with no user data. With neither the B nor the
@@ -6018,17 +6072,15 @@ fn no_user_data_chunk(tsn: u32) -> ChunkPayloadData {
     }
 }
 
-fn one_byte_message(tsn: u32) -> ChunkPayloadData {
-    ChunkPayloadData {
-        tsn,
-        stream_identifier: 1,
-        beginning_fragment: true,
-        ending_fragment: true,
-        // RFC 8831 section 6.6 sends an empty WebRTC message as one zero byte.
-        payload_type: PayloadProtocolIdentifier::BinaryEmpty,
-        user_data: Bytes::from_static(&[0]),
-        ..Default::default()
-    }
+fn no_user_data_association(state: AssociationState) -> Association {
+    let mut a = create_association(TransportConfig::default());
+    // Skip the handshake: drop the INIT a new client queues and install what
+    // the handshake would have negotiated.
+    a.control_queue.clear();
+    a.peer_verification_tag = NO_USER_DATA_PEER_TAG;
+    a.peer_last_tsn = NO_USER_DATA_CUMULATIVE_TSN;
+    a.set_state(state);
+    a
 }
 
 /// Feeds the chunks to the association as one datagram from the peer, through
@@ -6095,71 +6147,6 @@ fn abort_no_user_data_bytes(tsn: u32) -> Vec<u8> {
     ];
     expected.extend_from_slice(&tsn.to_be_bytes());
     expected
-}
-
-#[test]
-fn test_data_without_user_data_is_answered_with_abort_no_user_data() -> Result<()> {
-    let cumulative = NO_USER_DATA_CUMULATIVE_TSN;
-    // The states that receive DATA, RFC 9260 section 6.
-    for state in [
-        AssociationState::Established,
-        AssociationState::ShutdownPending,
-        AssociationState::ShutdownSent,
-    ] {
-        // The next expected TSN, one behind a gap, a duplicate of the
-        // cumulative TSN, and one on the far side of the TSN wrap.
-        for tsn in [cumulative + 1, cumulative + 2, cumulative, u32::MAX] {
-            let chunk = no_user_data_chunk(tsn);
-            assert_eq!(
-                chunk.marshal()?[2..4],
-                [0, 16],
-                "the Length field of a DATA chunk with no user data is 16"
-            );
-
-            let mut a = no_user_data_association(state);
-            no_user_data_datagram(&mut a, vec![chunk])?;
-
-            assert_eq!(
-                stored_data_chunks(&a),
-                0,
-                "RFC 9260 section 3.3.1: L MUST be greater than 0, \
-                 so a DATA chunk with no user data is never stored ({state}, tsn={tsn})"
-            );
-            assert_eq!(
-                a.peer_last_tsn, cumulative,
-                "a DATA chunk with no user data must not move the cumulative TSN ({state})"
-            );
-
-            let packets = a.gather_outbound(Instant::now()).0;
-            assert_eq!(
-                packets.len(),
-                1,
-                "RFC 9260 section 6.2: one ABORT answers a DATA chunk with \
-                 no user data ({state}, tsn={tsn})"
-            );
-            assert_eq!(
-                outbound_chunk_bytes(&packets[0])?,
-                abort_no_user_data_bytes(tsn),
-                "RFC 9260 sections 6.2 and 3.3.10.9: ABORT with one \"No User Data\" \
-                 cause carrying the TSN of the offending chunk ({state}, tsn={tsn})"
-            );
-
-            assert!(
-                a.is_closed(),
-                "RFC 9260 section 3.3.7: sending ABORT closes the association ({state})"
-            );
-            assert!(
-                core::iter::from_fn(|| a.poll()).any(|event| matches!(
-                    event,
-                    Event::AssociationLost {
-                        reason: AssociationError::TransportError
-                    }
-                )),
-                "the embedder learns that the peer violated the protocol ({state})"
-            );
-        }
-    }
-    Ok(())
 }
 
 /// A flood of DATA chunks with no user data. The TSNs skip every other value
@@ -6245,6 +6232,19 @@ fn test_data_without_user_data_stops_processing_the_packet() -> Result<()> {
     );
     assert!(a.is_closed());
     Ok(())
+}
+
+fn one_byte_message(tsn: u32) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        stream_identifier: 1,
+        beginning_fragment: true,
+        ending_fragment: true,
+        // RFC 8831 section 6.6 sends an empty WebRTC message as one zero byte.
+        payload_type: PayloadProtocolIdentifier::BinaryEmpty,
+        user_data: Bytes::from_static(&[0]),
+        ..Default::default()
+    }
 }
 
 /// Outside the states that receive DATA, a chunk with no user data is

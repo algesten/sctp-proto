@@ -2435,24 +2435,6 @@ impl Association {
         Ok(())
     }
 
-    /// RFC 9260 section 3.3.1 forbids a DATA chunk with no user data, so it is
-    /// never stored. In the states that receive DATA, section 6.2 answers it
-    /// with an ABORT. In any other state, section 6 discards it.
-    fn handle_data_without_user_data(&mut self, tsn: u32) -> Result<Vec<Packet>> {
-        match self.state() {
-            AssociationState::Established
-            | AssociationState::ShutdownPending
-            | AssociationState::ShutdownSent => Err(Error::ErrChunkPayloadNoUserData(tsn)),
-            state => {
-                debug!(
-                    "[{}] discard DATA without user data tsn={} in state '{}'",
-                    self.side, tsn, state
-                );
-                Ok(vec![])
-            }
-        }
-    }
-
     fn handle_data(&mut self, d: &ChunkPayloadData) -> Result<Vec<Packet>> {
         trace!(
             "[{}] DATA: tsn={} immediateSack={} len={}",
@@ -2540,6 +2522,24 @@ impl Association {
         }
 
         self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
+    }
+
+    /// RFC 9260 section 3.3.1 forbids a DATA chunk with no user data, so it is
+    /// never stored. In the states that receive DATA, section 6.2 answers it
+    /// with an ABORT. In any other state, section 6 discards it.
+    fn handle_data_without_user_data(&mut self, tsn: u32) -> Result<Vec<Packet>> {
+        match self.state() {
+            AssociationState::Established
+            | AssociationState::ShutdownPending
+            | AssociationState::ShutdownSent => Err(Error::ErrChunkPayloadNoUserData(tsn)),
+            state => {
+                debug!(
+                    "[{}] discard DATA without user data tsn={} in state '{}'",
+                    self.side, tsn, state
+                );
+                Ok(vec![])
+            }
+        }
     }
 
     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {

@@ -1343,3 +1343,270 @@ fn test_payload_queue_keeps_tsn_order_whatever_the_arrival_order() {
     assert!(!received.push(make_payload(first, 1), first.wrapping_sub(1)));
     assert_eq!(received.sorted.len(), 8);
 }
+
+///////////////////////////////////////////////////////////////////
+// ordering against sequence numbers the peer chooses
+///////////////////////////////////////////////////////////////////
+
+/// One chunk of a packet aimed at the ordered reassembly queue of one stream.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OrderedOp {
+    /// Ordered DATA chunk with the B bit set; `complete` sets the E bit too.
+    Data { ssn: u16, complete: bool },
+    /// FORWARD-TSN stream entry that skips every SSN up to `last_ssn`.
+    Forward { last_ssn: u16 },
+}
+
+/// The 22 DATA and 7 FORWARD-TSN chunks, in packet order, that made
+/// `slice::sort_by` panic in `ReassemblyQueue::push`. The SSNs lie more than
+/// half the 16-bit space apart, so RFC 1982 comparison orders them in a cycle.
+pub(crate) const CYCLIC_SSN_PACKET: [OrderedOp; 29] = {
+    use OrderedOp::{Data, Forward};
+    const fn whole(ssn: u16) -> OrderedOp {
+        Data {
+            ssn,
+            complete: true,
+        }
+    }
+    const fn partial(ssn: u16) -> OrderedOp {
+        Data {
+            ssn,
+            complete: false,
+        }
+    }
+    [
+        whole(4098),
+        whole(4099),
+        whole(16385),
+        whole(8193),
+        whole(8194),
+        Forward { last_ssn: 20345 },
+        Forward { last_ssn: 48830 },
+        whole(4),
+        whole(5),
+        whole(49154),
+        whole(6),
+        whole(49155),
+        whole(53250),
+        whole(4100),
+        Forward { last_ssn: 12345 },
+        whole(20483),
+        whole(24578),
+        Forward { last_ssn: 34543 },
+        whole(49156),
+        Forward { last_ssn: 54690 },
+        partial(12292),
+        Forward { last_ssn: 10684 },
+        whole(20485),
+        whole(24579),
+        partial(40964),
+        whole(24580),
+        whole(36869),
+        Forward { last_ssn: 35491 },
+        partial(11),
+    ]
+};
+
+#[test]
+fn test_reassembly_queue_cyclic_ssns_do_not_panic() -> Result<()> {
+    // Empty chunks as in the reported packet, and one byte each to show that
+    // the payload plays no part.
+    for user_data in [Bytes::new(), Bytes::from_static(b"x")] {
+        let mut rq = ReassemblyQueue::new(0, 65536);
+        for (tsn, op) in (1000..).zip(CYCLIC_SSN_PACKET) {
+            match op {
+                OrderedOp::Data { ssn, complete } => {
+                    rq.push(ordered_message(tsn, ssn, complete, user_data.clone()))?;
+                }
+                OrderedOp::Forward { last_ssn } => rq.forward_tsn_for_ordered(last_ssn),
+            }
+        }
+
+        while let Some(chunks) = rq.read() {
+            assert!(chunks.is_complete());
+        }
+    }
+    Ok(())
+}
+
+fn ordered_message(tsn: u32, ssn: u16, complete: bool, user_data: Bytes) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        stream_sequence_number: ssn,
+        beginning_fragment: true,
+        ending_fragment: complete,
+        user_data,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_reassembly_queue_delivers_in_ssn_order_across_the_wrap() -> Result<()> {
+    // RFC 9260 section 6.5: after SSN 65535 "the next Stream Sequence Number
+    // MUST be set to 0". Section 6.6: delivery follows the SSN order.
+    let in_order = [65533, 65534, 65535, 0, 1, 2];
+    for arrival in [
+        [65533, 65534, 65535, 0, 1, 2],
+        [2, 1, 0, 65535, 65534, 65533],
+        [1, 65535, 2, 65533, 0, 65534],
+        [0, 65534, 1, 65535, 2, 65533],
+    ] {
+        let mut rq = ReassemblyQueue::new(0, 65536);
+        rq.next_ssn = 65533;
+        for (tsn, ssn) in (10..).zip(arrival) {
+            rq.push(ordered_message(tsn, ssn, true, Bytes::from_static(b"x")))?;
+        }
+
+        let mut delivered = Vec::new();
+        while let Some(chunks) = rq.read() {
+            delivered.push(chunks.ssn);
+        }
+        assert_eq!(delivered, in_order, "arrival order {arrival:?}");
+        assert_eq!(rq.next_ssn, 3);
+        assert_eq!(rq.get_num_bytes(), 0);
+    }
+    Ok(())
+}
+
+/// xorshift64: repeatable input for the randomised test.
+struct TestRng(u64);
+
+impl TestRng {
+    fn new(seed: u64) -> Self {
+        TestRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    /// SSNs bunched in 16 groups spread around the 16-bit space, SSNs just
+    /// ahead of `next_ssn`, and SSNs from anywhere.
+    fn ssn(&mut self, next_ssn: u16) -> u16 {
+        match self.below(10) {
+            0..=5 => ((self.below(16) as u16) << 12) + self.below(24) as u16,
+            6..=7 => next_ssn.wrapping_add(self.below(8) as u16),
+            _ => self.below(1 << 16) as u16,
+        }
+    }
+}
+
+#[test]
+fn test_reassembly_queue_random_ssns_and_forward_tsn_do_not_panic() -> Result<()> {
+    // Both Forward-TSN variants, mixed with chunks whose SSNs come from all
+    // around the 16-bit space. Whatever order the queue ends up in, it must
+    // keep its byte count and hand out only whole messages, each once.
+    for seed in 0..400 {
+        let mut rng = TestRng::new(seed);
+        let mut rq = ReassemblyQueue::new(0, 65536);
+        let mut tsn = 0;
+        let mut open_messages = Vec::new();
+        let mut delivered = alloc::collections::BTreeSet::new();
+
+        for step in 0..300 {
+            match rng.below(20) {
+                0..=11 => {
+                    let chunk =
+                        random_ordered_chunk(&mut rng, rq.next_ssn, &mut tsn, &mut open_messages);
+                    rq.push(chunk)?;
+                }
+                12..=13 => rq.forward_tsn_for_ordered(rng.ssn(rq.next_ssn)),
+                14..=17 => {
+                    let last_ssn = rng.ssn(rq.next_ssn);
+                    let new_cumulative_tsn = (tsn + 4).saturating_sub(rng.below(64) as u32);
+                    let _ = rq.applicable_forward_tsn_for_ordered_bounded(
+                        last_ssn,
+                        new_cumulative_tsn,
+                        new_cumulative_tsn,
+                    );
+                    rq.forward_tsn_for_ordered_bounded(last_ssn, new_cumulative_tsn);
+                }
+                _ => {
+                    for _ in 0..=rng.below(4) {
+                        let Some(chunks) = rq.read() else { break };
+                        assert!(chunks.is_complete(), "seed {seed} step {step}");
+                        assert!(
+                            delivered.insert(chunks.chunks[0].tsn),
+                            "seed {seed} step {step}: delivered twice"
+                        );
+                    }
+                }
+            }
+
+            assert_eq!(
+                rq.get_num_bytes(),
+                rq.ordered.iter().map(Chunks::len).sum::<usize>(),
+                "seed {seed} step {step}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn random_ordered_chunk(
+    rng: &mut TestRng,
+    next_ssn: u16,
+    tsn: &mut u32,
+    open_messages: &mut Vec<(u16, u32)>,
+) -> ChunkPayloadData {
+    let user_data = Bytes::from(vec![0; 1 + rng.below(3) as usize]);
+    // Now and then, the second and last fragment of an earlier message.
+    if !open_messages.is_empty() && rng.below(5) == 0 {
+        let (ssn, first_tsn) =
+            open_messages.swap_remove(rng.below(open_messages.len() as u64) as usize);
+        return ChunkPayloadData {
+            tsn: first_tsn + 1,
+            stream_sequence_number: ssn,
+            ending_fragment: true,
+            user_data,
+            ..Default::default()
+        };
+    }
+    // Every other chunk starts a message and leaves the next TSN free.
+    *tsn += 2;
+    let ssn = rng.ssn(next_ssn);
+    let complete = rng.below(4) != 0;
+    if !complete {
+        open_messages.push((ssn, *tsn));
+    }
+    ordered_message(*tsn, ssn, complete, user_data)
+}
+
+#[test]
+fn test_fragments_reassemble_across_the_tsn_wrap_in_any_arrival_order() -> Result<()> {
+    // Six fragments with TSN 2^32 - 3 to 2, RFC 9260 section 6.9 step 2: "The
+    // transmitter MUST then assign, in sequence, a separate TSN to each".
+    let first_tsn = u32::MAX - 2;
+    let message = b"abcdef";
+    let fragment = |i: usize, unordered: bool| ChunkPayloadData {
+        tsn: first_tsn.wrapping_add(i as u32),
+        unordered,
+        beginning_fragment: i == 0,
+        ending_fragment: i == message.len() - 1,
+        user_data: Bytes::copy_from_slice(&message[i..=i]),
+        ..Default::default()
+    };
+    for arrival in [
+        [0, 1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1, 0],
+        [3, 0, 5, 2, 4, 1],
+        [2, 5, 1, 4, 0, 3],
+        [4, 3, 5, 0, 2, 1],
+    ] {
+        for unordered in [false, true] {
+            let mut rq = ReassemblyQueue::new(0, 65536);
+            for (received, i) in arrival.into_iter().enumerate() {
+                let complete = rq.push(fragment(i, unordered))?;
+                assert_eq!(complete, received == message.len() - 1);
+            }
+            let mut buf = [0; 6];
+            let chunks = rq.read().expect("a complete message");
+            assert_eq!(chunks.read(&mut buf)?, message.len());
+            assert_eq!(&buf, message, "arrival {arrival:?} unordered {unordered}");
+        }
+    }
+    Ok(())
+}

@@ -6,27 +6,6 @@ use crate::util::*;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
-use core::cmp::Ordering;
-
-fn sort_chunks_by_tsn(c: &mut [ChunkPayloadData]) {
-    c.sort_by(|a, b| {
-        if sna32lt(a.tsn, b.tsn) {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        }
-    });
-}
-
-fn sort_chunks_by_ssn(c: &mut [Chunks]) {
-    c.sort_by(|a, b| {
-        if sna16lt(a.ssn, b.ssn) {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        }
-    });
-}
 
 /// A chunk of data from the stream
 #[derive(Debug, PartialEq)]
@@ -124,9 +103,9 @@ impl Chunks {
             }
         }
 
-        // append and sort
-        self.chunks.push(chunk);
-        sort_chunks_by_tsn(&mut self.chunks);
+        // insert in TSN order
+        let at = self.chunks.partition_point(|c| sna32lt(c.tsn, chunk.tsn));
+        self.chunks.insert(at, chunk);
 
         // Check if we now have a complete set
         self.is_complete()
@@ -241,8 +220,10 @@ impl ReassemblyQueue {
             // First, insert into unordered_chunks array
             //atomic.AddUint64(&r.n_bytes, uint64(len(chunk.userData)))
             self.n_bytes += chunk.user_data.len();
-            self.unordered_chunks.push(chunk);
-            sort_chunks_by_tsn(&mut self.unordered_chunks);
+            let at = self
+                .unordered_chunks
+                .partition_point(|c| sna32lt(c.tsn, chunk.tsn));
+            self.unordered_chunks.insert(at, chunk);
 
             // Scan unordered_chunks that are contiguous (in TSN)
             // If found, append the complete set to the unordered array
@@ -275,12 +256,9 @@ impl ReassemblyQueue {
 
             // If not found, create a new chunkSet
             let mut cset = Chunks::new(chunk.stream_sequence_number, chunk.payload_type, vec![]);
-            let unordered = chunk.unordered;
             let ok = cset.push(chunk);
-            self.ordered.push_back(cset);
-            if !unordered {
-                sort_chunks_by_ssn(self.ordered.make_contiguous());
-            }
+            let at = self.ordered.partition_point(|s| sna16lt(s.ssn, cset.ssn));
+            self.ordered.insert(at, cset);
 
             Ok(ok)
         }

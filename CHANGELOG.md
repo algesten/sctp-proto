@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Prevent panics when inserting received DATA into reassembly queues #90
   * Abort the association on DATA chunks without user data #88
 
 # 0.11.0

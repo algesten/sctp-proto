@@ -2009,6 +2009,93 @@ fn test_assoc_abort() -> Result<()> {
     Ok(())
 }
 
+/// Between two real endpoints, a DATA chunk with no user data draws an ABORT
+/// that the peer accepts, and both ends close. RFC 9260 section 6.2.
+#[test]
+fn test_assoc_data_without_user_data_is_aborted() -> Result<()> {
+    let si: u16 = 1;
+    let tsn: u32 = 0x0102_0304;
+
+    let (mut pair, client_ch, server_ch) = create_association_pair(AckMode::NoDelay, 0)?;
+
+    establish_session_pair(&mut pair, client_ch, server_ch, si)?;
+
+    let transmit = {
+        let data = ChunkPayloadData {
+            tsn,
+            stream_identifier: si,
+            beginning_fragment: true,
+            ending_fragment: true,
+            payload_type: PayloadProtocolIdentifier::Binary,
+            ..Default::default()
+        };
+        assert_eq!(
+            data.marshal()?[2..4],
+            [0, 16],
+            "the Length field of a DATA chunk with no user data is 16"
+        );
+
+        let packet = pair
+            .client_conn_mut(client_ch)
+            .create_packet(vec![Box::new(data)])
+            .marshal()?;
+
+        Transmit {
+            now: pair.time,
+            remote: pair.server.addr,
+            ecn: None,
+            local_ip: None,
+            payload: Payload::RawEncode(vec![packet]),
+        }
+    };
+
+    pair.client.outbound.push_back(transmit);
+    pair.drive_client();
+    pair.drive_server();
+
+    // The server's answer, on its way to the client.
+    let (_, _, answer) = pair.client.inbound.back().expect("the server answers");
+    let mut expected = vec![
+        6, 0, // RFC 9260 section 3.3.7: ABORT, T bit clear
+        0, 12, // chunk length: 4-byte chunk header + one 8-byte error cause
+        0, 9, // RFC 9260 section 3.3.10.9: Cause Code = 9, "No User Data"
+        0, 8, // RFC 9260 section 3.3.10.9: Cause Length = 8
+    ];
+    expected.extend_from_slice(&tsn.to_be_bytes());
+    assert_eq!(
+        answer[12..],
+        expected[..],
+        "RFC 9260 sections 6.2 and 3.3.10.9: ABORT with one \"No User Data\" cause \
+         carrying the TSN of the offending chunk"
+    );
+
+    pair.drive();
+
+    assert_eq!(
+        AssociationState::Closed,
+        pair.server_conn_mut(server_ch).state(),
+        "RFC 9260 section 3.3.7: sending ABORT closes the association"
+    );
+    assert!(
+        core::iter::from_fn(|| pair.server_conn_mut(server_ch).poll()).any(|event| matches!(
+            event,
+            Event::AssociationLost {
+                reason: crate::AssociationError::TransportError
+            }
+        )),
+        "the embedder learns that the peer violated the protocol"
+    );
+    // The client's endpoint routes on the verification tag, so the ABORT
+    // carried the right one.
+    assert_eq!(
+        AssociationState::Closed,
+        pair.client_conn_mut(client_ch).state(),
+        "RFC 9260 section 8.5.1 B: the peer accepts the ABORT and closes"
+    );
+
+    Ok(())
+}
+
 #[test]
 fn test_association_handle_packet_before_init() -> Result<()> {
     //let _guard = subscribe();

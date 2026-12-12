@@ -5990,3 +5990,385 @@ fn forward_only_marker_ack_does_not_reset_peer_errors() {
         (true, true, 2)
     );
 }
+
+// DATA chunks without user data, RFC 9260 sections 3.3.1, 6.2 and 3.3.10.9.
+
+const NO_USER_DATA_PEER_TAG: u32 = 0x0bad_c0de;
+const NO_USER_DATA_CUMULATIVE_TSN: u32 = 99;
+
+#[test]
+fn test_data_without_user_data_is_answered_with_abort_no_user_data() -> Result<()> {
+    let cumulative = NO_USER_DATA_CUMULATIVE_TSN;
+    // The states that receive DATA, RFC 9260 section 6.
+    for state in [
+        AssociationState::Established,
+        AssociationState::ShutdownPending,
+        AssociationState::ShutdownSent,
+    ] {
+        // The next expected TSN, one behind a gap, a duplicate of the
+        // cumulative TSN, and one on the far side of the TSN wrap.
+        for tsn in [cumulative + 1, cumulative + 2, cumulative, u32::MAX] {
+            let chunk = no_user_data_chunk(tsn);
+            assert_eq!(
+                chunk.marshal()?[2..4],
+                [0, 16],
+                "the Length field of a DATA chunk with no user data is 16"
+            );
+
+            let mut a = no_user_data_association(state);
+            no_user_data_datagram(&mut a, vec![chunk])?;
+
+            assert_eq!(
+                stored_data_chunks(&a),
+                0,
+                "RFC 9260 section 3.3.1: L MUST be greater than 0, \
+                 so a DATA chunk with no user data is never stored ({state}, tsn={tsn})"
+            );
+            assert_eq!(
+                a.peer_last_tsn, cumulative,
+                "a DATA chunk with no user data must not move the cumulative TSN ({state})"
+            );
+
+            let packets = a.gather_outbound(Instant::now()).0;
+            assert_eq!(
+                packets.len(),
+                1,
+                "RFC 9260 section 6.2: one ABORT answers a DATA chunk with \
+                 no user data ({state}, tsn={tsn})"
+            );
+            assert_eq!(
+                outbound_chunk_bytes(&packets[0])?,
+                abort_no_user_data_bytes(tsn),
+                "RFC 9260 sections 6.2 and 3.3.10.9: ABORT with one \"No User Data\" \
+                 cause carrying the TSN of the offending chunk ({state}, tsn={tsn})"
+            );
+
+            assert!(
+                a.is_closed(),
+                "RFC 9260 section 3.3.7: sending ABORT closes the association ({state})"
+            );
+            assert!(
+                core::iter::from_fn(|| a.poll()).any(|event| matches!(
+                    event,
+                    Event::AssociationLost {
+                        reason: AssociationError::TransportError
+                    }
+                )),
+                "the embedder learns that the peer violated the protocol ({state})"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An unordered middle fragment with no user data. With neither the B nor the
+/// E bit it never completes a message, so a receiver that accepts it keeps it.
+fn no_user_data_chunk(tsn: u32) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        stream_identifier: 1,
+        unordered: true,
+        ..Default::default()
+    }
+}
+
+fn no_user_data_association(state: AssociationState) -> Association {
+    let mut a = create_association(TransportConfig::default());
+    // Skip the handshake: drop the INIT a new client queues and install what
+    // the handshake would have negotiated.
+    a.control_queue.clear();
+    a.peer_verification_tag = NO_USER_DATA_PEER_TAG;
+    a.peer_last_tsn = NO_USER_DATA_CUMULATIVE_TSN;
+    a.set_state(state);
+    a
+}
+
+/// Feeds the chunks to the association as one datagram from the peer, through
+/// the parser, the way `Endpoint::handle` hands it over.
+fn no_user_data_datagram(a: &mut Association, chunks: Vec<ChunkPayloadData>) -> Result<()> {
+    let packet = Packet {
+        common_header: CommonHeader {
+            source_port: a.destination_port,
+            destination_port: a.source_port,
+            verification_tag: a.my_verification_tag,
+        },
+        chunks: chunks
+            .into_iter()
+            .map(|chunk| Box::new(chunk) as Box<dyn Chunk + Send + Sync>)
+            .collect(),
+    }
+    .marshal()?;
+    a.handle_event(AssociationEvent(AssociationEventInner::Datagram(
+        Transmit {
+            now: Instant::now(),
+            remote: a.remote_addr(),
+            ecn: None,
+            local_ip: None,
+            payload: Payload::PartialDecode(crate::packet::PartialDecode::unmarshal(&packet)?),
+        },
+    )));
+    Ok(())
+}
+
+/// DATA chunks the association holds on to, in any of its receive queues.
+fn stored_data_chunks(a: &Association) -> usize {
+    a.payload_queue.len()
+        + a.deferred_reset_data.len()
+        + a.streams
+            .values()
+            .map(|s| {
+                let q = &s.reassembly_queue;
+                q.unordered_chunks.len()
+                    + q.ordered.iter().map(|c| c.chunks.len()).sum::<usize>()
+                    + q.unordered.iter().map(|c| c.chunks.len()).sum::<usize>()
+            })
+            .sum::<usize>()
+}
+
+/// The chunks of a packet the association wants to send, as raw bytes after
+/// the 12-byte common header, once its verification tag has been checked.
+fn outbound_chunk_bytes(raw: &Bytes) -> Result<Bytes> {
+    let packet = crate::packet::PartialDecode::unmarshal(raw)?.finish()?;
+    assert_eq!(
+        packet.common_header.verification_tag, NO_USER_DATA_PEER_TAG,
+        "RFC 9260 sections 8.5 and 8.5.1 B: outbound packets carry the peer's verification tag"
+    );
+    Ok(raw.slice(COMMON_HEADER_SIZE as usize..))
+}
+
+/// The ABORT of RFC 9260 section 6.2 exactly as it goes on the wire.
+fn abort_no_user_data_bytes(tsn: u32) -> Vec<u8> {
+    let mut expected = vec![
+        6, // RFC 9260 section 3.3.7: chunk type ABORT
+        0, // T bit clear: the packet carries the peer's own verification tag
+        0, 12, // chunk length: 4-byte chunk header + one 8-byte error cause
+        0, 9, // RFC 9260 section 3.3.10.9: Cause Code = 9, "No User Data"
+        0, 8, // RFC 9260 section 3.3.10.9: Cause Length = 8
+    ];
+    expected.extend_from_slice(&tsn.to_be_bytes());
+    expected
+}
+
+/// A flood of DATA chunks with no user data. The TSNs skip every other value
+/// so that none of them becomes cumulative.
+#[test]
+fn test_data_without_user_data_is_never_stored() -> Result<()> {
+    const PACKETS: u32 = 50;
+    // 12-byte common header + 74 chunks of 16 bytes = 1196 bytes per datagram.
+    const CHUNKS_PER_PACKET: u32 = 74;
+
+    let mut a = no_user_data_association(AssociationState::Established);
+    let window = a.get_my_receiver_window_credit();
+    let mut sent = vec![];
+    let mut tsn = NO_USER_DATA_CUMULATIVE_TSN;
+    for _ in 0..PACKETS {
+        let chunks = (0..CHUNKS_PER_PACKET)
+            .map(|_| {
+                tsn += 2;
+                no_user_data_chunk(tsn)
+            })
+            .collect();
+        no_user_data_datagram(&mut a, chunks)?;
+        sent.extend(a.gather_outbound(Instant::now()).0);
+    }
+
+    assert_eq!(
+        stored_data_chunks(&a),
+        0,
+        "RFC 9260 section 3.3.1: L MUST be greater than 0. The peer sent {} DATA chunks \
+         with no user data and the receive window still reads {} of {} bytes",
+        PACKETS * CHUNKS_PER_PACKET,
+        a.get_my_receiver_window_credit(),
+        window
+    );
+    assert_eq!(
+        sent.len(),
+        1,
+        "RFC 9260 section 6.2: the first DATA chunk with no user data is answered \
+         with one ABORT and nothing follows it"
+    );
+    assert_eq!(
+        outbound_chunk_bytes(&sent[0])?,
+        abort_no_user_data_bytes(NO_USER_DATA_CUMULATIVE_TSN + 2),
+        "RFC 9260 section 3.3.10.9: the cause carries the TSN of the first offending chunk"
+    );
+    assert!(
+        a.is_closed(),
+        "RFC 9260 section 3.3.7: sending ABORT closes the association"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_data_without_user_data_stops_processing_the_packet() -> Result<()> {
+    let cumulative = NO_USER_DATA_CUMULATIVE_TSN;
+    let mut a = no_user_data_association(AssociationState::Established);
+    no_user_data_datagram(
+        &mut a,
+        vec![
+            one_byte_message(cumulative + 1),
+            no_user_data_chunk(cumulative + 2),
+            one_byte_message(cumulative + 3),
+        ],
+    )?;
+
+    let packets = a.gather_outbound(Instant::now()).0;
+    assert_eq!(
+        packets.len(),
+        1,
+        "RFC 9260 section 6.2: one ABORT, and no SACK for a closed association"
+    );
+    assert_eq!(
+        outbound_chunk_bytes(&packets[0])?,
+        abort_no_user_data_bytes(cumulative + 2),
+        "RFC 9260 section 3.3.10.9: the cause names the chunk with no user data, \
+         not its neighbours"
+    );
+    assert_eq!(
+        a.stats.get_num_datas(),
+        2,
+        "chunks bundled behind the offending one are not processed once the \
+         association is aborted"
+    );
+    assert!(a.is_closed());
+    Ok(())
+}
+
+fn one_byte_message(tsn: u32) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        stream_identifier: 1,
+        beginning_fragment: true,
+        ending_fragment: true,
+        // RFC 8831 section 6.6 sends an empty WebRTC message as one zero byte.
+        payload_type: PayloadProtocolIdentifier::BinaryEmpty,
+        user_data: Bytes::from_static(&[0]),
+        ..Default::default()
+    }
+}
+
+/// Outside the states that receive DATA, a chunk with no user data is
+/// discarded without an ABORT, RFC 9260 section 6.
+#[test]
+fn test_data_without_user_data_is_discarded_outside_data_transfer_states() -> Result<()> {
+    for state in [
+        AssociationState::Closed,
+        AssociationState::CookieWait,
+        AssociationState::CookieEchoed,
+        AssociationState::ShutdownReceived,
+        AssociationState::ShutdownAckSent,
+    ] {
+        let mut a = no_user_data_association(state);
+        for tsn in 1..=8 {
+            no_user_data_datagram(
+                &mut a,
+                vec![no_user_data_chunk(NO_USER_DATA_CUMULATIVE_TSN + 2 * tsn)],
+            )?;
+        }
+
+        assert_eq!(
+            stored_data_chunks(&a),
+            0,
+            "RFC 9260 section 3.3.1: L MUST be greater than 0, \
+             so a DATA chunk with no user data is never stored ({state})"
+        );
+        assert!(
+            a.streams.is_empty(),
+            "a discarded DATA chunk must not open its stream ({state})"
+        );
+        assert_eq!(
+            a.peer_last_tsn, NO_USER_DATA_CUMULATIVE_TSN,
+            "a discarded DATA chunk must not move the cumulative TSN ({state})"
+        );
+        assert!(
+            a.gather_outbound(Instant::now()).0.is_empty(),
+            "RFC 9260 section 6: outside ESTABLISHED, SHUTDOWN-PENDING and SHUTDOWN-SENT \
+             the chunk is discarded without a reply ({state})"
+        );
+        assert_eq!(a.state(), state, "discarding leaves the state alone");
+        assert!(
+            a.poll().is_none(),
+            "discarding raises no event for the embedder ({state})"
+        );
+    }
+    Ok(())
+}
+
+/// One byte of user data is legal. WebRTC sends an empty message that way,
+/// RFC 8831 section 6.6.
+#[test]
+fn test_data_with_one_byte_of_user_data_is_accepted() -> Result<()> {
+    let cumulative = NO_USER_DATA_CUMULATIVE_TSN;
+    let mut chunk = one_byte_message(cumulative + 1);
+    chunk.immediate_sack = true;
+    assert_eq!(
+        chunk.marshal()?[2..4],
+        [0, 17],
+        "RFC 9260 section 3.3.1: one byte of user data gives Length = 17"
+    );
+
+    let mut a = no_user_data_association(AssociationState::Established);
+    no_user_data_datagram(&mut a, vec![chunk])?;
+
+    assert!(
+        !a.is_closed(),
+        "a one-byte DATA chunk is legal and must not abort the association"
+    );
+    assert_eq!(a.peer_last_tsn, cumulative + 1);
+
+    let packets = a.gather_outbound(Instant::now()).0;
+    assert_eq!(packets.len(), 1, "the chunk is acknowledged");
+    let packet = crate::packet::PartialDecode::unmarshal(&packets[0])?.finish()?;
+    assert_eq!(packet.chunks.len(), 1);
+    let sack = packet.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkSelectiveAck>()
+        .expect("a SACK, not an ABORT");
+    assert_eq!(sack.cumulative_tsn_ack, cumulative + 1);
+
+    let message = a.stream(1)?.read_sctp()?.expect("the message is readable");
+    assert_eq!(message.ppi, PayloadProtocolIdentifier::BinaryEmpty);
+    assert_eq!(message.len(), 1);
+    Ok(())
+}
+
+/// An empty write queues no DATA chunk, RFC 9260 section 6.2.
+#[test]
+fn test_write_never_queues_data_without_user_data() -> Result<()> {
+    let mut a = no_user_data_association(AssociationState::Established);
+    let mut stream = a
+        .create_stream(1, false, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+    assert_eq!(stream.write(b"")?, 0);
+    assert_eq!(stream.write_chunk(&Bytes::new())?, 0);
+    assert_eq!(
+        stream.write_sctp(&Bytes::new(), PayloadProtocolIdentifier::StringEmpty)?,
+        0
+    );
+    assert_eq!(
+        stream.write_with_ppi(&[], PayloadProtocolIdentifier::BinaryEmpty)?,
+        0
+    );
+    assert_eq!(stream.write_chunks(&mut [Bytes::new()])?, 0);
+    assert_eq!(
+        a.outbound_queue.pending_len(),
+        0,
+        "RFC 9260 section 6.2: an empty write must not queue a DATA chunk"
+    );
+    assert!(
+        a.gather_outbound(Instant::now()).0.is_empty(),
+        "RFC 9260 section 6.2: an endpoint SHOULD NOT send a DATA chunk with no user data"
+    );
+
+    a.stream(1)?
+        .write_with_ppi(&[0], PayloadProtocolIdentifier::BinaryEmpty)?;
+    let packets = a.gather_outbound(Instant::now()).0;
+    assert_eq!(packets.len(), 1);
+    let chunks = outbound_chunk_bytes(&packets[0])?;
+    assert_eq!(
+        chunks[..4],
+        [0, 3, 0, 17],
+        "an empty WebRTC message leaves as one unfragmented DATA chunk with Length = 17"
+    );
+    Ok(())
+}

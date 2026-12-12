@@ -104,6 +104,47 @@ fn test_abort_chunk_many_error_causes() -> Result<()> {
     Ok(())
 }
 
+/// The "No User Data" cause on the wire, RFC 9260 section 3.3.10.9.
+#[test]
+fn test_abort_chunk_no_user_data_cause() -> Result<()> {
+    for tsn in [0u32, 1, 0x0102_0304, u32::MAX] {
+        let cause = ErrorCause::no_user_data(tsn);
+        assert_eq!(
+            cause.length(),
+            8,
+            "RFC 9260 section 3.3.10.9: Cause Length = 8"
+        );
+
+        let abort = ChunkAbort {
+            error_causes: vec![cause],
+        };
+        let raw = abort.marshal()?;
+        let mut expected = vec![
+            6, 0, // RFC 9260 section 3.3.7: Type = 6, T bit clear
+            0, 12, // chunk length: 4-byte chunk header + the 8-byte cause
+            0, 9, // RFC 9260 section 3.3.10.9: Cause Code = 9
+            0, 8, // RFC 9260 section 3.3.10.9: Cause Length = 8
+        ];
+        expected.extend_from_slice(&tsn.to_be_bytes());
+        assert_eq!(
+            raw, expected,
+            "RFC 9260 section 3.3.10.9: the cause value is the TSN in network byte order"
+        );
+
+        let parsed = ChunkAbort::unmarshal(&raw)?;
+        assert_eq!(parsed.error_causes.len(), 1, "should have only one cause");
+        assert_eq!(parsed.error_causes[0].error_cause_code(), NO_USER_DATA);
+        assert_eq!(parsed.error_causes[0].raw, tsn.to_be_bytes()[..]);
+        assert_eq!(parsed.to_string(), abort.to_string());
+        assert!(
+            parsed.to_string().ends_with(" - No User Data"),
+            "the cause is printed by name: {parsed}"
+        );
+    }
+
+    Ok(())
+}
+
 ///////////////////////////////////////////////////////////////////
 //chunk_error_test
 ///////////////////////////////////////////////////////////////////

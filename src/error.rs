@@ -163,6 +163,8 @@ pub enum Error {
     ErrUnexpectedQState,
     #[error("receive buffer exhausted during message reassembly")]
     ErrReceiveBufferExhausted,
+    #[error("DATA chunk with TSN {0} carries no user data")]
+    ErrChunkPayloadNoUserData(u32),
     #[error("try again")]
     ErrTryAgain,
 

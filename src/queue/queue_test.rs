@@ -1407,17 +1407,6 @@ pub(crate) const CYCLIC_SSN_PACKET: [OrderedOp; 29] = {
     ]
 };
 
-fn ordered_message(tsn: u32, ssn: u16, complete: bool, user_data: Bytes) -> ChunkPayloadData {
-    ChunkPayloadData {
-        tsn,
-        stream_sequence_number: ssn,
-        beginning_fragment: true,
-        ending_fragment: complete,
-        user_data,
-        ..Default::default()
-    }
-}
-
 #[test]
 fn test_reassembly_queue_cyclic_ssns_do_not_panic() -> Result<()> {
     // Empty chunks as in the reported packet, and one byte each to show that
@@ -1438,6 +1427,17 @@ fn test_reassembly_queue_cyclic_ssns_do_not_panic() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn ordered_message(tsn: u32, ssn: u16, complete: bool, user_data: Bytes) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        stream_sequence_number: ssn,
+        beginning_fragment: true,
+        ending_fragment: complete,
+        user_data,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -1494,35 +1494,6 @@ impl TestRng {
     }
 }
 
-fn random_ordered_chunk(
-    rng: &mut TestRng,
-    next_ssn: u16,
-    tsn: &mut u32,
-    open_messages: &mut Vec<(u16, u32)>,
-) -> ChunkPayloadData {
-    let user_data = Bytes::from(vec![0; 1 + rng.below(3) as usize]);
-    // Now and then, the second and last fragment of an earlier message.
-    if !open_messages.is_empty() && rng.below(5) == 0 {
-        let (ssn, first_tsn) =
-            open_messages.swap_remove(rng.below(open_messages.len() as u64) as usize);
-        return ChunkPayloadData {
-            tsn: first_tsn + 1,
-            stream_sequence_number: ssn,
-            ending_fragment: true,
-            user_data,
-            ..Default::default()
-        };
-    }
-    // Every other chunk starts a message and leaves the next TSN free.
-    *tsn += 2;
-    let ssn = rng.ssn(next_ssn);
-    let complete = rng.below(4) != 0;
-    if !complete {
-        open_messages.push((ssn, *tsn));
-    }
-    ordered_message(*tsn, ssn, complete, user_data)
-}
-
 #[test]
 fn test_reassembly_queue_random_ssns_and_forward_tsn_do_not_panic() -> Result<()> {
     // Both Forward-TSN variants, mixed with chunks whose SSNs come from all
@@ -1573,6 +1544,35 @@ fn test_reassembly_queue_random_ssns_and_forward_tsn_do_not_panic() -> Result<()
         }
     }
     Ok(())
+}
+
+fn random_ordered_chunk(
+    rng: &mut TestRng,
+    next_ssn: u16,
+    tsn: &mut u32,
+    open_messages: &mut Vec<(u16, u32)>,
+) -> ChunkPayloadData {
+    let user_data = Bytes::from(vec![0; 1 + rng.below(3) as usize]);
+    // Now and then, the second and last fragment of an earlier message.
+    if !open_messages.is_empty() && rng.below(5) == 0 {
+        let (ssn, first_tsn) =
+            open_messages.swap_remove(rng.below(open_messages.len() as u64) as usize);
+        return ChunkPayloadData {
+            tsn: first_tsn + 1,
+            stream_sequence_number: ssn,
+            ending_fragment: true,
+            user_data,
+            ..Default::default()
+        };
+    }
+    // Every other chunk starts a message and leaves the next TSN free.
+    *tsn += 2;
+    let ssn = rng.ssn(next_ssn);
+    let complete = rng.below(4) != 0;
+    if !complete {
+        open_messages.push((ssn, *tsn));
+    }
+    ordered_message(*tsn, ssn, complete, user_data)
 }
 
 #[test]

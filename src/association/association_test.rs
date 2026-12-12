@@ -6373,6 +6373,37 @@ fn test_write_never_queues_data_without_user_data() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_cyclic_ssns_with_forward_tsn_in_one_packet_do_not_panic() -> Result<()> {
+    assert_eq!(
+        cyclic_ssn_packet(&Bytes::new())?.marshal()?.len(),
+        448,
+        "the reported packet: 22 empty DATA chunks and 7 FORWARD-TSN chunks"
+    );
+
+    // The report sent the packet before COOKIE-ECHO; the queue is just as
+    // reachable on an established association and with DATA that carries bytes.
+    for state in [AssociationState::Closed, AssociationState::Established] {
+        for user_data in [Bytes::new(), Bytes::from_static(b"x")] {
+            let mut a = create_association(TransportConfig::default());
+            a.state = state;
+            a.use_forward_tsn = true;
+            a.peer_last_tsn = 999;
+
+            // Other checks may refuse this packet; it must not panic.
+            let handled = a.handle_inbound(cyclic_ssn_packet(&user_data)?, Instant::now());
+
+            if state == AssociationState::Established && !user_data.is_empty() {
+                handled?;
+                while let Some(chunks) = a.stream(0)?.read()? {
+                    assert!(chunks.is_complete());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `CYCLIC_SSN_PACKET` as one SCTP packet on stream 0, TSNs from 1000.
 fn cyclic_ssn_packet(user_data: &Bytes) -> Result<Packet> {
     use crate::queue::queue_test::{CYCLIC_SSN_PACKET, OrderedOp};
@@ -6409,35 +6440,4 @@ fn cyclic_ssn_packet(user_data: &Bytes) -> Result<Packet> {
     };
     // Through the wire format, as the peer's bytes arrive.
     Packet::unmarshal(&packet.marshal()?)
-}
-
-#[test]
-fn test_cyclic_ssns_with_forward_tsn_in_one_packet_do_not_panic() -> Result<()> {
-    assert_eq!(
-        cyclic_ssn_packet(&Bytes::new())?.marshal()?.len(),
-        448,
-        "the reported packet: 22 empty DATA chunks and 7 FORWARD-TSN chunks"
-    );
-
-    // The report sent the packet before COOKIE-ECHO; the queue is just as
-    // reachable on an established association and with DATA that carries bytes.
-    for state in [AssociationState::Closed, AssociationState::Established] {
-        for user_data in [Bytes::new(), Bytes::from_static(b"x")] {
-            let mut a = create_association(TransportConfig::default());
-            a.state = state;
-            a.use_forward_tsn = true;
-            a.peer_last_tsn = 999;
-
-            // Other checks may refuse this packet; it must not panic.
-            let handled = a.handle_inbound(cyclic_ssn_packet(&user_data)?, Instant::now());
-
-            if state == AssociationState::Established && !user_data.is_empty() {
-                handled?;
-                while let Some(chunks) = a.stream(0)?.read()? {
-                    assert!(chunks.is_complete());
-                }
-            }
-        }
-    }
-    Ok(())
 }

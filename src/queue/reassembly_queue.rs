@@ -178,13 +178,15 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) unordered_chunks: VecDeque<Chunks>,
     pub(crate) n_bytes: usize,
     /// `n_bytes` of this queue and of every queue that shares the counter.
-    total_bytes: Arc<AtomicUsize>,
+    total_bytes: Option<Arc<AtomicUsize>>,
     pub(crate) max_message_size: u32,
 }
 
 impl Drop for ReassemblyQueue {
     fn drop(&mut self) {
-        self.total_bytes.fetch_sub(self.n_bytes, Ordering::Relaxed);
+        if let Some(total) = &self.total_bytes {
+            total.fetch_sub(self.n_bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -203,7 +205,7 @@ impl ReassemblyQueue {
             unordered: VecDeque::new(),
             unordered_chunks: VecDeque::new(),
             n_bytes: 0,
-            total_bytes: Arc::default(),
+            total_bytes: None,
             max_message_size,
         }
     }
@@ -211,7 +213,8 @@ impl ReassemblyQueue {
     /// Counts the bytes of this queue in `total` as well, so that the owner
     /// of several queues knows what they hold together without asking each.
     pub(crate) fn counted_in(mut self, total: Arc<AtomicUsize>) -> Self {
-        self.total_bytes = total;
+        debug_assert!(self.n_bytes == 0 && self.total_bytes.is_none());
+        self.total_bytes = Some(total);
         self
     }
 
@@ -545,13 +548,17 @@ impl ReassemblyQueue {
 
     fn add_num_bytes(&mut self, n_bytes: usize) {
         self.n_bytes += n_bytes;
-        self.total_bytes.fetch_add(n_bytes, Ordering::Relaxed);
+        if let Some(total) = &self.total_bytes {
+            total.fetch_add(n_bytes, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
         let n_bytes = n_bytes.min(self.n_bytes);
         self.n_bytes -= n_bytes;
-        self.total_bytes.fetch_sub(n_bytes, Ordering::Relaxed);
+        if let Some(total) = &self.total_bytes {
+            total.fetch_sub(n_bytes, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn get_num_bytes(&self) -> usize {

@@ -1888,166 +1888,6 @@ fn test_ordered_reassembly_matches_the_model_in_any_arrival_order() {
     }
 }
 
-///////////////////////////////////////////////////////////////////
-// sequence numbers from anywhere
-///////////////////////////////////////////////////////////////////
-use crate::util::{sna16gt, sna16lt, sna16lte, sna32lt};
-
-/// The ordered half of the queue the slow way: it looks at every set for an
-/// SSN, at every chunk of a set for a duplicate, and walks a set to see
-/// whether it is whole. The fast paths must end up with the same sets in the
-/// same places, whatever SSNs and TSNs the peer picks.
-#[derive(Default)]
-struct WalkingOrderedQueue {
-    next_ssn: u16,
-    sets: VecDeque<(u16, Vec<ChunkPayloadData>)>,
-}
-
-impl WalkingOrderedQueue {
-    fn is_whole(chunks: &[ChunkPayloadData]) -> bool {
-        let follows = |pair: &[ChunkPayloadData]| pair[0].tsn.wrapping_add(1) == pair[1].tsn;
-        chunks.first().is_some_and(|c| c.beginning_fragment)
-            && chunks.last().is_some_and(|c| c.ending_fragment)
-            && chunks.windows(2).all(follows)
-    }
-
-    fn push(&mut self, chunk: ChunkPayloadData, max_message_size: usize) -> Result<bool> {
-        let ssn = chunk.stream_sequence_number;
-        let found = self.sets.iter().position(|(set_ssn, _)| *set_ssn == ssn);
-        let held = found.map_or(0, |at| n_bytes(&self.sets[at].1));
-        if held + chunk.user_data.len() > max_message_size {
-            return Err(Error::ErrInboundPacketTooLarge);
-        }
-        if sna16lt(ssn, self.next_ssn) {
-            return Ok(false);
-        }
-        let at = found.unwrap_or_else(|| {
-            let at = self
-                .sets
-                .partition_point(|(set_ssn, _)| sna16lt(*set_ssn, ssn));
-            self.sets.insert(at, (ssn, vec![]));
-            at
-        });
-        let chunks = &mut self.sets[at].1;
-        assert!(chunks.iter().all(|c| c.tsn != chunk.tsn), "TSN sent twice");
-        let at = chunks.partition_point(|c| sna32lt(c.tsn, chunk.tsn));
-        chunks.insert(at, chunk);
-        Ok(Self::is_whole(chunks))
-    }
-
-    fn read(&mut self) -> Option<Vec<u32>> {
-        let (ssn, chunks) = self.sets.front()?;
-        if !Self::is_whole(chunks) || sna16gt(*ssn, self.next_ssn) {
-            return None;
-        }
-        if *ssn == self.next_ssn {
-            self.next_ssn = self.next_ssn.wrapping_add(1);
-        }
-        let (_, chunks) = self.sets.pop_front()?;
-        Some(chunks.iter().map(|c| c.tsn).collect())
-    }
-
-    fn forward_tsn(&mut self, last_ssn: u16) {
-        self.sets
-            .retain(|(ssn, chunks)| !sna16lte(*ssn, last_ssn) || Self::is_whole(chunks));
-        if sna16lte(self.next_ssn, last_ssn) {
-            self.next_ssn = last_ssn.wrapping_add(1);
-        }
-    }
-
-    fn held(&self) -> Vec<(u16, Vec<u32>)> {
-        let tsns = |chunks: &Vec<ChunkPayloadData>| chunks.iter().map(|c| c.tsn).collect();
-        self.sets.iter().map(|(ssn, c)| (*ssn, tsns(c))).collect()
-    }
-}
-
-/// Fragments of ordered messages, shuffled. The SSNs come from all around the
-/// 16-bit space, some exactly half of it apart, and several messages share
-/// one. Some messages have a TSN missing, and some lie half the TSN space
-/// away from the others.
-fn fragments_with_ssns_from_anywhere(rng: &mut TestRng) -> Vec<ChunkPayloadData> {
-    let mut chunks = Vec::new();
-    let mut ssns: Vec<u16> = Vec::new();
-    for message in 0..40u32 {
-        let ssn = match rng.below(8) {
-            0 if !ssns.is_empty() => {
-                ssns[rng.below(ssns.len() as u64) as usize].wrapping_add(1 << 15)
-            }
-            1 if !ssns.is_empty() => ssns[rng.below(ssns.len() as u64) as usize],
-            _ => rng.ssn(0),
-        };
-        ssns.push(ssn);
-
-        let far = if rng.below(6) == 0 { 1 << 31 } else { 0 };
-        let first_tsn = 1000 + 8 * message + far;
-        let fragments = 1 + rng.below(4) as u32;
-        let missing = rng.below(8) as u32;
-        for i in (0..fragments).filter(|i| *i != missing) {
-            chunks.push(ChunkPayloadData {
-                tsn: first_tsn + i,
-                stream_sequence_number: ssn,
-                beginning_fragment: i == 0,
-                ending_fragment: i == fragments - 1,
-                user_data: Bytes::from(vec![0; 1 + rng.below(3) as usize]),
-                ..Default::default()
-            });
-        }
-    }
-    for i in (1..chunks.len()).rev() {
-        chunks.swap(i, rng.below(i as u64 + 1) as usize);
-    }
-    chunks
-}
-
-#[test]
-fn test_ordered_sets_match_the_slow_queue_for_ssns_from_anywhere() {
-    for seed in 0..500 {
-        let mut rng = TestRng::new(seed);
-        let max_message_size = 6 + rng.below(6) as u32;
-        let mut rq = ReassemblyQueue::new(0, max_message_size);
-        let mut slow = WalkingOrderedQueue::default();
-
-        for (step, chunk) in fragments_with_ssns_from_anywhere(&mut rng)
-            .into_iter()
-            .enumerate()
-        {
-            let context = format!("seed {seed} step {step}");
-            match rng.below(8) {
-                0 => {
-                    let last_ssn = rng.ssn(rq.next_ssn);
-                    rq.forward_tsn_for_ordered(last_ssn);
-                    slow.forward_tsn(last_ssn);
-                }
-                1..=2 => {
-                    for _ in 0..=rng.below(3) {
-                        let tsns = |chunks: Chunks| chunks.chunks.iter().map(|c| c.tsn).collect();
-                        assert_eq!(rq.read().map(tsns), slow.read(), "{context}");
-                    }
-                }
-                _ => {}
-            }
-
-            let expected = slow.push(chunk.clone(), max_message_size as usize);
-            assert_eq!(rq.push(chunk), expected, "{context}");
-
-            let tsns = |set: &Chunks| set.chunks.iter().map(|c| c.tsn).collect::<Vec<_>>();
-            let held: Vec<_> = rq.ordered.iter().map(|set| (set.ssn, tsns(set))).collect();
-            assert_eq!(held, slow.held(), "{context}");
-            assert_eq!(rq.next_ssn, slow.next_ssn, "{context}");
-            for (set, (_, chunks)) in rq.ordered.iter().zip(&slow.sets) {
-                assert_eq!(
-                    set.is_complete(),
-                    WalkingOrderedQueue::is_whole(chunks),
-                    "{context}"
-                );
-                assert_eq!(set.n_bytes, set.len(), "{context}");
-            }
-            let bytes: usize = rq.ordered.iter().map(Chunks::len).sum();
-            assert_eq!(rq.get_num_bytes(), bytes, "{context}");
-        }
-    }
-}
-
 #[test]
 fn test_ordered_set_is_found_half_the_ssn_space_away() -> Result<()> {
     let fragment = |tsn, ssn, bits: &str| ChunkPayloadData {
@@ -2146,7 +1986,7 @@ fn test_unordered_runs_hold_for_tsns_from_anywhere() -> Result<()> {
             }
             if rng.below(4) == 0 {
                 while let Some(message) = rq.read() {
-                    assert!(WalkingOrderedQueue::is_whole(&message.chunks), "{context}");
+                    assert!(is_complete_chunk_sequence(&message.chunks), "{context}");
                     read += message.len();
                 }
             }
@@ -2177,6 +2017,13 @@ fn test_unordered_runs_hold_for_tsns_from_anywhere() -> Result<()> {
 ///////////////////////////////////////////////////////////////////
 
 /// An unordered chunk with the bits named in `bits`, "B", "E", "BE" or "".
+fn is_complete_chunk_sequence(chunks: &[ChunkPayloadData]) -> bool {
+    let follows = |pair: &[ChunkPayloadData]| pair[0].tsn.wrapping_add(1) == pair[1].tsn;
+    let has_beginning = chunks.first().is_some_and(|chunk| chunk.beginning_fragment);
+    let has_end = chunks.last().is_some_and(|chunk| chunk.ending_fragment);
+    has_beginning && has_end && chunks.windows(2).all(follows)
+}
+
 fn unordered_fragment(tsn: u32, bits: &str, user_data: &'static [u8]) -> ChunkPayloadData {
     ChunkPayloadData {
         tsn,

@@ -4696,7 +4696,6 @@ fn test_out_of_band_association_stream_negotiation() {
             .with_max_num_inbound_streams(200),
     );
 
-    // Remote uses default config — token always advertises u16::MAX
     let remote_config = TransportConfig::default();
 
     let local_init_bytes = generate_snap_token(&config).unwrap();
@@ -4705,9 +4704,8 @@ fn test_out_of_band_association_stream_negotiation() {
     let local_init = ChunkInit::unmarshal(&local_init_bytes).unwrap();
     let remote_init = ChunkInit::unmarshal(&remote_init_bytes).unwrap();
 
-    // Token always advertises u16::MAX for stream counts
     assert_eq!(local_init.num_outbound_streams, u16::MAX);
-    assert_eq!(local_init.num_inbound_streams, u16::MAX);
+    assert_eq!(local_init.num_inbound_streams, 200);
     assert_eq!(remote_init.num_outbound_streams, u16::MAX);
     assert_eq!(remote_init.num_inbound_streams, u16::MAX);
 
@@ -4731,11 +4729,8 @@ fn test_out_of_band_association_stream_negotiation() {
         "Outbound streams should be clamped by local config"
     );
 
-    // The peer was told u16::MAX, so it is held to that and not to the
-    // config. my_max_num_inbound_streams = min(local_in=MAX, remote_out=MAX)
     assert_eq!(
-        assoc.my_max_num_inbound_streams,
-        u16::MAX,
+        assoc.my_max_num_inbound_streams, 200,
         "Inbound streams should follow the local token"
     );
 }

@@ -2301,8 +2301,8 @@ impl Association {
             .ordered
             .iter()
             .chain(&queue.unordered)
+            .chain(&queue.unordered_chunks)
             .flat_map(|chunks| chunks.chunks.iter())
-            .chain(queue.unordered_chunks.iter())
             .map(|chunk| chunk.tsn)
             .collect();
         self.deferred_reset_data

@@ -23,6 +23,10 @@ pub struct Chunks {
     pub chunks: Vec<ChunkPayloadData>,
     offset: usize,
     index: usize,
+    /// User data held, counted as chunks are pushed.
+    pub(crate) n_bytes: usize,
+    /// Places where a chunk does not carry the TSN after the chunk before it.
+    n_gaps: usize,
 }
 
 impl Chunks {
@@ -86,25 +90,41 @@ impl Chunks {
         ppi: PayloadProtocolIdentifier,
         chunks: Vec<ChunkPayloadData>,
     ) -> Self {
+        let n_bytes = chunks.iter().map(|c| c.user_data.len()).sum();
+        let n_gaps = chunks
+            .windows(2)
+            .filter(|pair| pair[0].tsn.wrapping_add(1) != pair[1].tsn)
+            .count();
         Chunks {
             ssn,
             ppi,
             chunks,
             offset: 0,
             index: 0,
+            n_bytes,
+            n_gaps,
         }
     }
 
     pub(crate) fn push(&mut self, chunk: ChunkPayloadData) -> bool {
-        // check if dup
-        for c in &self.chunks {
-            if c.tsn == chunk.tsn {
-                return false;
-            }
+        // insert in TSN order, unless the TSN is already there
+        let at = self.chunks.partition_point(|c| sna32lt(c.tsn, chunk.tsn));
+        if self.chunks.get(at).is_some_and(|c| c.tsn == chunk.tsn) {
+            return false;
         }
 
-        // insert in TSN order
-        let at = self.chunks.partition_point(|c| sna32lt(c.tsn, chunk.tsn));
+        // The gap between the two neighbours goes, and the chunk may leave
+        // one on either side.
+        let gap = |before: Option<u32>, after: Option<u32>| match (before, after) {
+            (Some(before), Some(after)) => usize::from(before.wrapping_add(1) != after),
+            _ => 0,
+        };
+        let before = at.checked_sub(1).map(|i| self.chunks[i].tsn);
+        let after = self.chunks.get(at).map(|c| c.tsn);
+        let tsn = Some(chunk.tsn);
+        self.n_gaps = self.n_gaps + gap(before, tsn) + gap(tsn, after) - gap(before, after);
+
+        self.n_bytes += chunk.user_data.len();
         self.chunks.insert(at, chunk);
 
         // Check if we now have a complete set
@@ -112,48 +132,12 @@ impl Chunks {
     }
 
     pub(crate) fn is_complete(&self) -> bool {
-        // Condition for complete set
-        //   0. Has at least one chunk.
-        //   1. Begins with beginningFragment set to true
-        //   2. Ends with endingFragment set to true
-        //   3. TSN monotinically increase by 1 from beginning to end
-
-        // 0.
-        let n_chunks = self.chunks.len();
-        if n_chunks == 0 {
-            return false;
-        }
-
-        // 1.
-        if !self.chunks[0].beginning_fragment {
-            return false;
-        }
-
-        // 2.
-        if !self.chunks[n_chunks - 1].ending_fragment {
-            return false;
-        }
-
-        // 3.
-        let mut last_tsn = 0u32;
-        for (i, c) in self.chunks.iter().enumerate() {
-            if i > 0 {
-                // Fragments must have contiguous TSN
-                // From RFC 4960 Section 3.3.1:
-                //   When a user message is fragmented into multiple chunks, the TSNs are
-                //   used by the receiver to reassemble the message.  This means that the
-                //   TSNs for each fragment of a fragmented user message MUST be strictly
-                //   sequential.
-                if c.tsn != last_tsn.wrapping_add(1) {
-                    // mid or end fragment is missing
-                    return false;
-                }
-            }
-
-            last_tsn = c.tsn;
-        }
-
-        true
+        // A complete set begins with a B fragment, ends with an E fragment
+        // and each chunk in between carries the TSN after the one before it
+        // (RFC 9260 section 3.3.1).
+        self.n_gaps == 0
+            && self.chunks.first().is_some_and(|c| c.beginning_fragment)
+            && self.chunks.last().is_some_and(|c| c.ending_fragment)
     }
 
     fn is_missing_tsn_at_or_before(&self, cumulative_tsn: u32) -> bool {
@@ -181,8 +165,15 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) next_ssn: u16,
     /// expected SSN for next ordered chunk
     pub(crate) ordered: VecDeque<Chunks>,
+    /// Whether `ordered` is sorted by SSN. It is while all its sets lie within
+    /// half the SSN space of each other. Past that distance SSN comparison
+    /// puts them in a cycle and a binary search can miss a set.
+    ordered_is_sorted: bool,
     pub(crate) unordered: VecDeque<Chunks>,
-    pub(crate) unordered_chunks: Vec<ChunkPayloadData>,
+    /// Unordered fragments of messages that are not whole yet, as runs of
+    /// consecutive TSNs in TSN order. A run ends at an E fragment and the
+    /// next one starts at a B fragment, so a run holds one message at most.
+    pub(crate) unordered_chunks: VecDeque<Chunks>,
     pub(crate) n_bytes: usize,
     pub(crate) max_message_size: u32,
 }
@@ -198,8 +189,9 @@ impl ReassemblyQueue {
             si,
             next_ssn: 0, // From RFC 4960 Sec 6.5:
             ordered: VecDeque::new(),
+            ordered_is_sorted: true,
             unordered: VecDeque::new(),
-            unordered_chunks: vec![],
+            unordered_chunks: VecDeque::new(),
             n_bytes: 0,
             max_message_size,
         }
@@ -210,184 +202,115 @@ impl ReassemblyQueue {
             return Ok(false);
         }
 
+        let size = chunk.user_data.len();
+        let max_size = self.max_message_size as usize;
+
         if chunk.unordered {
-            // Check if adding this chunk would exceed limit for unordered
-            let projected_size = self.calculate_unordered_message_size(&chunk);
-            if projected_size > self.max_message_size as usize {
-                return Err(Error::ErrInboundPacketTooLarge);
-            }
-
-            // First, insert into unordered_chunks array
-            //atomic.AddUint64(&r.n_bytes, uint64(len(chunk.userData)))
-            self.n_bytes += chunk.user_data.len();
-            let at = self
-                .unordered_chunks
-                .partition_point(|c| sna32lt(c.tsn, chunk.tsn));
-            self.unordered_chunks.insert(at, chunk);
-
-            // Scan unordered_chunks that are contiguous (in TSN)
-            // If found, append the complete set to the unordered array
-            if let Some(cset) = self.find_complete_unordered_chunk_set() {
-                self.unordered.push_back(cset);
+            // A message in one chunk needs no reassembly.
+            if chunk.beginning_fragment && chunk.ending_fragment {
+                if size > max_size {
+                    return Err(Error::ErrInboundPacketTooLarge);
+                }
+                self.n_bytes += size;
+                self.unordered
+                    .push_back(Chunks::new(0, chunk.payload_type, vec![chunk]));
                 return Ok(true);
             }
 
-            Ok(false)
+            // The run that ends right before this chunk and the run that
+            // starts right after it. The chunk joins them, unless a B or E
+            // bit says that a message begins or ends in between.
+            let runs = &self.unordered_chunks;
+            let at = runs.partition_point(|run| sna32lt(run.chunks[0].tsn, chunk.tsn));
+            let joins_previous = !chunk.beginning_fragment
+                && at.checked_sub(1).is_some_and(|previous| {
+                    let last = runs[previous].chunks.last().expect("a run holds a chunk");
+                    !last.ending_fragment && last.tsn.wrapping_add(1) == chunk.tsn
+                });
+            let joins_next = !chunk.ending_fragment
+                && runs.get(at).is_some_and(|next| {
+                    let first = &next.chunks[0];
+                    !first.beginning_fragment && chunk.tsn.wrapping_add(1) == first.tsn
+                });
+
+            // Check if adding this chunk would exceed limit for unordered
+            let mut message_size = size;
+            if joins_previous {
+                message_size += runs[at - 1].n_bytes;
+            }
+            if joins_next {
+                message_size += runs[at].n_bytes;
+            }
+            if message_size > max_size {
+                return Err(Error::ErrInboundPacketTooLarge);
+            }
+            self.n_bytes += size;
+
+            // From here on `at` is the run that takes the chunk.
+            let runs = &mut self.unordered_chunks;
+            let at = if joins_previous { at - 1 } else { at };
+            if joins_previous || joins_next {
+                runs[at].push(chunk);
+            } else {
+                runs.insert(at, Chunks::new(0, chunk.payload_type, vec![chunk]));
+            }
+            if joins_previous && joins_next {
+                let next = runs.remove(at + 1).expect("the run after the chunk");
+                runs[at].n_bytes += next.n_bytes;
+                runs[at].chunks.extend(next.chunks);
+            }
+
+            // A run from a B fragment to an E fragment is a whole message.
+            if !runs[at].is_complete() {
+                return Ok(false);
+            }
+            let mut message = runs.remove(at).expect("the run of the chunk");
+            message.ppi = message.chunks[0].payload_type;
+            self.unordered.push_back(message);
+
+            Ok(true)
         } else {
+            // The chunk set of this SSN, or the place for a new one. A
+            // binary search finds the set while the sets are sorted. When
+            // they are not, every set is looked at.
+            let ssn = chunk.stream_sequence_number;
+            if self.ordered.is_empty() {
+                self.ordered_is_sorted = true;
+            }
+            let at = self.ordered.partition_point(|s| sna16lt(s.ssn, ssn));
+            let found = if self.ordered_is_sorted {
+                Some(at).filter(|&at| self.ordered.get(at).is_some_and(|s| s.ssn == ssn))
+            } else {
+                self.ordered.iter().position(|s| s.ssn == ssn)
+            };
+
             // Check if adding this chunk would exceed limit for ordered
-            let projected_size = self.calculate_ordered_message_size(&chunk);
-            if projected_size > self.max_message_size as usize {
+            let held = found.map_or(0, |at| self.ordered[at].n_bytes);
+            if held + size > max_size {
                 return Err(Error::ErrInboundPacketTooLarge);
             }
 
             // This is an ordered chunk
-            if sna16lt(chunk.stream_sequence_number, self.next_ssn) {
+            if sna16lt(ssn, self.next_ssn) {
                 return Ok(false);
             }
 
-            self.n_bytes += chunk.user_data.len();
+            self.n_bytes += size;
 
-            // Check if a chunkSet with the SSN already exists
-            for s in &mut self.ordered {
-                if s.ssn == chunk.stream_sequence_number {
-                    return Ok(s.push(chunk));
+            let at = found.unwrap_or_else(|| {
+                // The sets stay sorted when the new SSN is less than half
+                // the SSN space after the first one or before the last one.
+                let near = |from: u16, to: u16| to.wrapping_sub(from) < 1 << 15;
+                if let (Some(first), Some(last)) = (self.ordered.front(), self.ordered.back()) {
+                    self.ordered_is_sorted &= near(first.ssn, ssn) || near(ssn, last.ssn);
                 }
-            }
+                self.ordered
+                    .insert(at, Chunks::new(ssn, chunk.payload_type, vec![]));
+                at
+            });
 
-            // If not found, create a new chunkSet
-            let mut cset = Chunks::new(chunk.stream_sequence_number, chunk.payload_type, vec![]);
-            let ok = cset.push(chunk);
-            let at = self.ordered.partition_point(|s| sna16lt(s.ssn, cset.ssn));
-            self.ordered.insert(at, cset);
-
-            Ok(ok)
+            Ok(self.ordered[at].push(chunk))
         }
-    }
-
-    fn calculate_ordered_message_size(&self, new_chunk: &ChunkPayloadData) -> usize {
-        let ssn = new_chunk.stream_sequence_number;
-        let existing: usize = self
-            .ordered
-            .iter()
-            .find(|s| s.ssn == ssn)
-            .map(|s| s.len())
-            .unwrap_or(0);
-        existing + new_chunk.user_data.len()
-    }
-
-    fn calculate_unordered_message_size(&self, new_chunk: &ChunkPayloadData) -> usize {
-        // For unordered, calculate size of contiguous chunk set this belongs to
-        // This is more complex - need to find the message boundary
-
-        // first find the set of TSNs that preceeds this chunk
-        let prefix = if new_chunk.beginning_fragment {
-            0
-        } else if let Some(mut p) = self
-            .unordered_chunks
-            .iter()
-            .rposition(|f| f.tsn == new_chunk.tsn.wrapping_sub(1))
-        {
-            let mut cnt = 0;
-            let mut tsn = new_chunk.tsn;
-            loop {
-                if self.unordered_chunks[p].tsn == tsn.wrapping_sub(1) {
-                    cnt += self.unordered_chunks[p].user_data.len();
-                    tsn = self.unordered_chunks[p].tsn;
-                } else {
-                    break;
-                }
-
-                if self.unordered_chunks[p].beginning_fragment || (p == 0) {
-                    break;
-                }
-                p -= 1;
-            }
-            cnt
-        } else {
-            0
-        };
-
-        // next find the set of TSNs that succeeds this chunk
-        let suffix = if new_chunk.ending_fragment {
-            0
-        } else if let Some(mut p) = self
-            .unordered_chunks
-            .iter()
-            .rposition(|f| f.tsn == new_chunk.tsn.wrapping_add(1))
-        {
-            let mut cnt = 0;
-            let mut tsn = new_chunk.tsn;
-            while p < self.unordered_chunks.len() {
-                if self.unordered_chunks[p].tsn == tsn.wrapping_add(1) {
-                    cnt += self.unordered_chunks[p].user_data.len();
-                    tsn = self.unordered_chunks[p].tsn;
-                } else {
-                    break;
-                }
-
-                if self.unordered_chunks[p].ending_fragment {
-                    break;
-                }
-                p += 1;
-            }
-            cnt
-        } else {
-            0
-        };
-
-        // now sum the lengths together
-        prefix + new_chunk.user_data.len() + suffix
-    }
-
-    pub(crate) fn find_complete_unordered_chunk_set(&mut self) -> Option<Chunks> {
-        let mut start_idx = -1isize;
-        let mut n_chunks = 0usize;
-        let mut last_tsn = 0u32;
-        let mut found = false;
-
-        for (i, c) in self.unordered_chunks.iter().enumerate() {
-            // seek beginning
-            if c.beginning_fragment {
-                start_idx = i as isize;
-                n_chunks = 1;
-                last_tsn = c.tsn;
-
-                if c.ending_fragment {
-                    found = true;
-                    break;
-                }
-                continue;
-            }
-
-            if start_idx < 0 {
-                continue;
-            }
-
-            // Check if contiguous in TSN
-            if c.tsn != last_tsn.wrapping_add(1) {
-                start_idx = -1;
-                continue;
-            }
-
-            last_tsn = c.tsn;
-            n_chunks += 1;
-
-            if c.ending_fragment {
-                found = true;
-                break;
-            }
-        }
-
-        if !found {
-            return None;
-        }
-
-        // Extract the range of chunks
-        let chunks: Vec<ChunkPayloadData> = self
-            .unordered_chunks
-            .drain(start_idx as usize..(start_idx as usize) + n_chunks)
-            .collect();
-        Some(Chunks::new(0, chunks[0].payload_type, chunks))
     }
 
     pub(crate) fn is_readable(&self) -> bool {
@@ -582,18 +505,23 @@ impl ReassemblyQueue {
     /// Just remove chunks that are equal to or older than new_cumulative_tsn
     /// from the unordered_chunks
     pub(crate) fn forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
-        let mut last_idx: isize = -1;
-        for (i, c) in self.unordered_chunks.iter().enumerate() {
-            if sna32gt(c.tsn, new_cumulative_tsn) {
+        // The runs are in TSN order, so these chunks are at the front.
+        while let Some(run) = self.unordered_chunks.front_mut() {
+            let n_chunks = run
+                .chunks
+                .partition_point(|c| sna32lte(c.tsn, new_cumulative_tsn));
+            let n_bytes = run
+                .chunks
+                .drain(..n_chunks)
+                .map(|c| c.user_data.len())
+                .sum();
+            run.n_bytes -= n_bytes;
+            let emptied = run.chunks.is_empty();
+            self.subtract_num_bytes(n_bytes);
+            if !emptied {
                 break;
             }
-            last_idx = i as isize;
-        }
-        if last_idx >= 0 {
-            for i in 0..(last_idx + 1) as usize {
-                self.subtract_num_bytes(self.unordered_chunks[i].user_data.len());
-            }
-            self.unordered_chunks.drain(..(last_idx + 1) as usize);
+            self.unordered_chunks.pop_front();
         }
     }
 

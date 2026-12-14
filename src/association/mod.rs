@@ -49,9 +49,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use core::net::{IpAddr, SocketAddr};
 use core::str::FromStr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use log::{debug, error, trace, warn};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -280,6 +281,11 @@ pub struct Association {
     my_max_num_outbound_streams: u16,
     my_cookie: Option<ParamStateCookie>,
 
+    /// User data in the reassembly queues of all streams, counted by the
+    /// queues themselves.
+    reassembly_bytes: Arc<AtomicUsize>,
+    /// A stream that had a message to read when it was last looked at.
+    readable_stream: Option<StreamId>,
     payload_queue: PayloadQueue,
     outbound_queue: OutboundQueue,
     control_queue: VecDeque<Packet>,
@@ -319,6 +325,7 @@ pub struct Association {
     // per inbound packet context
     delayed_ack_triggered: bool,
     immediate_ack_triggered: bool,
+    invalid_stream_reported: bool,
 
     pub(crate) stats: AssociationStats,
     ack_state: AckState,
@@ -377,10 +384,12 @@ impl Default for Association {
             local_ip: None,
             source_port: 0,
             destination_port: 0,
-            my_max_num_inbound_streams: 0,
-            my_max_num_outbound_streams: 0,
+            my_max_num_inbound_streams: u16::MAX,
+            my_max_num_outbound_streams: u16::MAX,
             my_cookie: None,
 
+            reassembly_bytes: Arc::default(),
+            readable_stream: None,
             payload_queue: PayloadQueue::default(),
             outbound_queue: OutboundQueue::default(),
             control_queue: VecDeque::default(),
@@ -420,6 +429,7 @@ impl Default for Association {
             // per inbound packet context
             delayed_ack_triggered: false,
             immediate_ack_triggered: false,
+            invalid_stream_reported: false,
 
             stats: AssociationStats::default(),
             ack_state: AckState::default(),
@@ -593,10 +603,12 @@ impl Association {
             tsn,
         );
 
-        // Negotiate stream counts: use the smaller of our config limit and
-        // what the remote offers (RFC 4960 §5.1.1 cross-negotiation).
+        // Negotiate stream counts (RFC 9260 section 5.1.1). The peer sends
+        // on the streams our token accepts, which is all it knows of our
+        // limit. We send on the smaller of our config limit and what the
+        // remote accepts.
         this.my_max_num_inbound_streams = core::cmp::min(
-            config.max_num_inbound_streams(),
+            local_init.num_inbound_streams,
             remote_init.num_outbound_streams,
         );
         this.my_max_num_outbound_streams = core::cmp::min(
@@ -840,20 +852,30 @@ impl Association {
         }
     }
 
-    fn receive_capacity_exhausted(&self) -> bool {
+    fn receive_capacity_exhausted(&mut self) -> bool {
         self.get_my_receiver_window_credit() == 0
             && (!self.deferred_reset_data.is_empty()
-                || self
-                    .streams
-                    .values()
-                    .any(|s| s.get_num_bytes_in_reassembly_queue() > 0))
+                || self.reassembly_bytes.load(Ordering::Relaxed) > 0)
             && self.payload_queue.is_empty()
-            && !self.streams.values().any(|s| {
-                matches!(
-                    s.state,
-                    RecvSendState::Readable | RecvSendState::ReadWritable
-                ) && s.reassembly_queue.is_readable()
-            })
+            && !self.has_readable_stream()
+    }
+
+    /// Whether the application can read a message from some stream. The
+    /// stream that had one last time is looked at first, and every stream
+    /// only when that one has none left.
+    fn has_readable_stream(&mut self) -> bool {
+        let readable = |s: &StreamState| {
+            matches!(
+                s.state,
+                RecvSendState::Readable | RecvSendState::ReadWritable
+            ) && s.reassembly_queue.is_readable()
+        };
+        let known = self.readable_stream.and_then(|id| self.streams.get(&id));
+        if !known.is_some_and(readable) {
+            let found = self.streams.iter().find(|(_, s)| readable(s));
+            self.readable_stream = found.map(|(id, _)| *id);
+        }
+        self.readable_stream.is_some()
     }
 
     fn abort_receive_capacity(&mut self) {
@@ -1513,9 +1535,9 @@ impl Association {
             )
         });
 
+        let reassembly_queue = self.new_reassembly_queue(stream_identifier);
         if let Some(stream) = self.streams.get_mut(&stream_identifier) {
-            stream.reassembly_queue =
-                ReassemblyQueue::new(stream_identifier, self.max_receive_message_size);
+            stream.reassembly_queue = reassembly_queue;
         }
         if !self.stream_reset_blocked(stream_identifier) {
             self.unregister_stream(stream_identifier, false);
@@ -1657,6 +1679,7 @@ impl Association {
     fn handle_chunk_start(&mut self) {
         self.delayed_ack_triggered = false;
         self.immediate_ack_triggered = false;
+        self.invalid_stream_reported = false;
     }
 
     fn handle_chunk_end(&mut self, now: Instant) {
@@ -1759,10 +1782,12 @@ impl Association {
         }
 
         // Should we be setting any of these permanently until we've ACKed further?
+        // Each direction has as many streams as its sender asked for, up to
+        // what its receiver accepts (RFC 9260 section 5.1.1).
         self.my_max_num_inbound_streams =
-            core::cmp::min(i.num_inbound_streams, self.my_max_num_inbound_streams);
+            core::cmp::min(i.num_outbound_streams, self.my_max_num_inbound_streams);
         self.my_max_num_outbound_streams =
-            core::cmp::min(i.num_outbound_streams, self.my_max_num_outbound_streams);
+            core::cmp::min(i.num_inbound_streams, self.my_max_num_outbound_streams);
         self.peer_verification_tag = i.initiate_tag;
         self.source_port = p.common_header.destination_port;
         self.destination_port = p.common_header.source_port;
@@ -1827,9 +1852,9 @@ impl Association {
         }
 
         self.my_max_num_inbound_streams =
-            core::cmp::min(i.num_inbound_streams, self.my_max_num_inbound_streams);
+            core::cmp::min(i.num_outbound_streams, self.my_max_num_inbound_streams);
         self.my_max_num_outbound_streams =
-            core::cmp::min(i.num_outbound_streams, self.my_max_num_outbound_streams);
+            core::cmp::min(i.num_inbound_streams, self.my_max_num_outbound_streams);
         self.peer_verification_tag = i.initiate_tag;
         if self.source_port != p.common_header.destination_port
             || self.destination_port != p.common_header.source_port
@@ -2301,8 +2326,8 @@ impl Association {
             .ordered
             .iter()
             .chain(&queue.unordered)
+            .chain(&queue.unordered_chunks)
             .flat_map(|chunks| chunks.chunks.iter())
-            .chain(queue.unordered_chunks.iter())
             .map(|chunk| chunk.tsn)
             .collect();
         self.deferred_reset_data
@@ -2448,6 +2473,9 @@ impl Association {
         if d.user_data.is_empty() {
             return self.handle_data_without_user_data(d.tsn);
         }
+        if d.stream_identifier >= self.my_max_num_inbound_streams {
+            return self.handle_data_on_invalid_stream(d);
+        }
 
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
         let mut stream_handle_data = false;
@@ -2510,6 +2538,7 @@ impl Association {
                 self.payload_queue.push(d.clone(), self.peer_last_tsn);
                 self.events.push_back(Event::DatagramReceived);
                 if queued && s.reassembly_queue.is_readable() {
+                    self.readable_stream = Some(d.stream_identifier);
                     self.events.push_back(Event::Stream(StreamEvent::Readable {
                         id: d.stream_identifier,
                     }))
@@ -2540,6 +2569,51 @@ impl Association {
                 Ok(vec![])
             }
         }
+    }
+
+    /// DATA on a stream id outside the negotiated range (RFC 9260 section
+    /// 6.5). No stream is created and the data is dropped. A chunk with the
+    /// next TSN in order is acknowledged and answered with an ERROR chunk
+    /// that names the stream id.
+    fn handle_data_on_invalid_stream(&mut self, d: &ChunkPayloadData) -> Result<Vec<Packet>> {
+        debug!(
+            "[{}] DATA tsn={} on invalid stream {}",
+            self.side, d.tsn, d.stream_identifier
+        );
+
+        // The SACK covers this TSN when it is the next one in order. A TSN
+        // past a gap would have to be kept until the gap closes, and nothing
+        // limits how many of those the peer sends. The peer sends it again.
+        let in_order = d.tsn == self.peer_last_tsn.wrapping_add(1);
+        if in_order {
+            let received = ChunkPayloadData {
+                tsn: d.tsn,
+                ..Default::default()
+            };
+            self.payload_queue.push(received, self.peer_last_tsn);
+        }
+        let mut reply = self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack)?;
+
+        // A received packet is answered with one ERROR chunk, for the first
+        // such DATA chunk in it that was acknowledged. Each ERROR chunk
+        // leaves in a packet of its own, a packet can bundle many DATA
+        // chunks, and a TSN that was acknowledged before can arrive again.
+        if !in_order || core::mem::replace(&mut self.invalid_stream_reported, true) {
+            return Ok(reply);
+        }
+
+        let mut stream_identifier = BytesMut::with_capacity(4);
+        stream_identifier.put_u16(d.stream_identifier);
+        stream_identifier.put_u16(0); // reserved
+        let error = ChunkError {
+            error_causes: vec![crate::chunk::ErrorCause {
+                code: crate::chunk::INVALID_STREAM_IDENTIFIER,
+                raw: stream_identifier.freeze(),
+            }],
+        };
+        reply.push(self.create_packet(vec![Box::new(error)]));
+
+        Ok(reply)
     }
 
     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
@@ -3496,7 +3570,7 @@ impl Association {
             self.side,
             stream_identifier,
             self.max_payload_size,
-            self.max_receive_message_size,
+            self.new_reassembly_queue(stream_identifier),
             default_payload_type,
         );
 
@@ -3534,11 +3608,15 @@ impl Association {
         }
     }
 
+    /// The reassembly queue of a stream. Its bytes count against the receive
+    /// window.
+    fn new_reassembly_queue(&self, stream_identifier: StreamId) -> ReassemblyQueue {
+        ReassemblyQueue::new(stream_identifier, self.max_receive_message_size)
+            .counted_in(self.reassembly_bytes.clone())
+    }
+
     pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
-        let mut bytes_queued = 0;
-        for s in self.streams.values() {
-            bytes_queued += s.get_num_bytes_in_reassembly_queue() as u32;
-        }
+        let mut bytes_queued = self.reassembly_bytes.load(Ordering::Relaxed) as u32;
         for chunk in self.deferred_reset_data.values() {
             bytes_queued += chunk.user_data.len() as u32;
         }

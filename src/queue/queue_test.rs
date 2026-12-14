@@ -1610,3 +1610,590 @@ fn test_fragments_reassemble_across_the_tsn_wrap_in_any_arrival_order() -> Resul
     }
     Ok(())
 }
+
+///////////////////////////////////////////////////////////////////
+// reassembly against models that look at every chunk held
+///////////////////////////////////////////////////////////////////
+use alloc::collections::{BTreeMap, VecDeque};
+
+fn n_bytes<'a>(chunks: impl IntoIterator<Item = &'a ChunkPayloadData>) -> usize {
+    chunks.into_iter().map(|c| c.user_data.len()).sum()
+}
+
+fn user_data(chunks: impl IntoIterator<Item = ChunkPayloadData>) -> Vec<u8> {
+    chunks.into_iter().flat_map(|c| c.user_data).collect()
+}
+
+fn read_message(rq: &mut ReassemblyQueue) -> Option<Vec<u8>> {
+    let chunks = rq.read()?;
+    assert!(chunks.is_complete());
+    let mut buf = vec![0; chunks.len()];
+    assert_eq!(chunks.read(&mut buf), Ok(buf.len()));
+    Some(buf)
+}
+
+/// Chunks with consecutive TSNs from 100, cut into messages of one to five
+/// fragments. One B or E bit in twelve is wrong, the arrival order is random
+/// and the last few chunks never arrive. `ssn_of` names the SSN of a message.
+fn random_fragments(
+    rng: &mut TestRng,
+    unordered: bool,
+    ssn_of: impl Fn(u16) -> u16,
+) -> Vec<ChunkPayloadData> {
+    let mut chunks = Vec::new();
+    for message in 0.. {
+        if chunks.len() >= 40 {
+            break;
+        }
+        let fragments = 1 + rng.below(5);
+        for i in 0..fragments {
+            let tsn = 100 + chunks.len() as u32;
+            chunks.push(ChunkPayloadData {
+                tsn,
+                unordered,
+                stream_sequence_number: ssn_of(message),
+                beginning_fragment: (i == 0) != (rng.below(12) == 0),
+                ending_fragment: (i == fragments - 1) != (rng.below(12) == 0),
+                user_data: Bytes::from(vec![tsn as u8; 1 + rng.below(3) as usize]),
+                ..Default::default()
+            });
+        }
+    }
+    for i in (1..chunks.len()).rev() {
+        chunks.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    chunks.truncate(chunks.len() - rng.below(4) as usize);
+    chunks
+}
+
+/// Unordered reassembly worked out from the chunks held: a message is the
+/// stretch of consecutive TSNs around a chunk that no B or E bit cuts.
+#[derive(Default)]
+struct UnorderedModel {
+    held: BTreeMap<u32, ChunkPayloadData>,
+    whole: VecDeque<Vec<u8>>,
+}
+
+impl UnorderedModel {
+    fn push(&mut self, chunk: ChunkPayloadData, max_message_size: usize) -> Result<bool> {
+        let (mut first, mut last) = (chunk.tsn, chunk.tsn);
+        let (mut begins, mut ends) = (chunk.beginning_fragment, chunk.ending_fragment);
+        while !begins {
+            match self.held.get(&(first - 1)) {
+                Some(before) if !before.ending_fragment => {
+                    first -= 1;
+                    begins = before.beginning_fragment;
+                }
+                _ => break,
+            }
+        }
+        while !ends {
+            match self.held.get(&(last + 1)) {
+                Some(after) if !after.beginning_fragment => {
+                    last += 1;
+                    ends = after.ending_fragment;
+                }
+                _ => break,
+            }
+        }
+
+        let held = n_bytes(self.held.range(first..=last).map(|(_, c)| c));
+        if held + chunk.user_data.len() > max_message_size {
+            return Err(Error::ErrInboundPacketTooLarge);
+        }
+        self.held.insert(chunk.tsn, chunk);
+        if begins && ends {
+            let message = (first..=last).map(|tsn| self.held.remove(&tsn).unwrap());
+            self.whole.push_back(user_data(message));
+        }
+        Ok(begins && ends)
+    }
+
+    fn forward_tsn(&mut self, new_cumulative_tsn: u32) {
+        self.held.retain(|tsn, _| *tsn > new_cumulative_tsn);
+    }
+
+    fn n_bytes(&self) -> usize {
+        n_bytes(self.held.values()) + self.whole.iter().map(Vec::len).sum::<usize>()
+    }
+}
+
+/// The runs hold what the model holds, in TSN order, and none of them could
+/// have been joined to its neighbour or handed out.
+fn assert_runs_match(rq: &ReassemblyQueue, model: &UnorderedModel, context: &str) {
+    let tsns = |run: &Chunks| run.chunks.iter().map(|c| c.tsn).collect::<Vec<_>>();
+    let held: Vec<u32> = rq.unordered_chunks.iter().flat_map(tsns).collect();
+    assert_eq!(
+        held,
+        model.held.keys().copied().collect::<Vec<_>>(),
+        "{context}"
+    );
+    for run in &rq.unordered_chunks {
+        let (first, last) = (&run.chunks[0], run.chunks.last().unwrap());
+        assert_eq!(
+            (last.tsn - first.tsn) as usize,
+            run.chunks.len() - 1,
+            "{context}"
+        );
+        assert_eq!(run.n_bytes, run.len(), "{context}");
+        assert!(!run.is_complete(), "{context}");
+    }
+    for (run, next) in rq
+        .unordered_chunks
+        .iter()
+        .zip(rq.unordered_chunks.iter().skip(1))
+    {
+        let (last, first) = (run.chunks.last().unwrap(), &next.chunks[0]);
+        assert!(
+            last.tsn + 1 != first.tsn || last.ending_fragment || first.beginning_fragment,
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn test_unordered_reassembly_matches_the_model_in_any_arrival_order() {
+    for seed in 0..500 {
+        let mut rng = TestRng::new(seed);
+        let max_message_size = 5 + rng.below(8) as u32;
+        let mut rq = ReassemblyQueue::new(0, max_message_size);
+        let mut model = UnorderedModel::default();
+
+        for (step, chunk) in random_fragments(&mut rng, true, |_| 0)
+            .into_iter()
+            .enumerate()
+        {
+            let context = format!("seed {seed} step {step}");
+            if rng.below(15) == 0 {
+                let new_cumulative_tsn = 100 + rng.below(40) as u32;
+                rq.forward_tsn_for_unordered(new_cumulative_tsn);
+                model.forward_tsn(new_cumulative_tsn);
+            }
+
+            let expected = model.push(chunk.clone(), max_message_size as usize);
+            assert_eq!(rq.push(chunk), expected, "{context}");
+            assert_eq!(rq.get_num_bytes(), model.n_bytes(), "{context}");
+            assert_runs_match(&rq, &model, &context);
+
+            if rng.below(3) == 0 {
+                while let Some(message) = read_message(&mut rq) {
+                    assert_eq!(Some(message), model.whole.pop_front(), "{context}");
+                }
+                assert!(model.whole.is_empty(), "{context}");
+            }
+        }
+    }
+}
+
+/// Ordered reassembly worked out from the chunks held, with the check that
+/// walks every TSN of a message.
+#[derive(Default)]
+struct OrderedModel {
+    next_ssn: u16,
+    sets: BTreeMap<u16, BTreeMap<u32, ChunkPayloadData>>,
+}
+
+impl OrderedModel {
+    fn is_whole(set: &BTreeMap<u32, ChunkPayloadData>) -> bool {
+        let tsns: Vec<u32> = set.keys().copied().collect();
+        set.values().next().unwrap().beginning_fragment
+            && set.values().next_back().unwrap().ending_fragment
+            && tsns.windows(2).all(|pair| pair[0] + 1 == pair[1])
+    }
+
+    fn push(&mut self, chunk: ChunkPayloadData, max_message_size: usize) -> Result<bool> {
+        let ssn = chunk.stream_sequence_number;
+        let held = self.sets.get(&ssn).map_or(0, |set| n_bytes(set.values()));
+        if held + chunk.user_data.len() > max_message_size {
+            return Err(Error::ErrInboundPacketTooLarge);
+        }
+        if ssn < self.next_ssn {
+            return Ok(false);
+        }
+        let set = self.sets.entry(ssn).or_default();
+        set.insert(chunk.tsn, chunk);
+        Ok(Self::is_whole(set))
+    }
+
+    fn read(&mut self) -> Option<Vec<u8>> {
+        let (&ssn, set) = self.sets.first_key_value()?;
+        if !Self::is_whole(set) || ssn > self.next_ssn {
+            return None;
+        }
+        if ssn == self.next_ssn {
+            self.next_ssn += 1;
+        }
+        self.sets
+            .remove(&ssn)
+            .map(|set| user_data(set.into_values()))
+    }
+
+    fn forward_tsn(&mut self, last_ssn: u16) {
+        self.sets
+            .retain(|ssn, set| *ssn > last_ssn || Self::is_whole(set));
+        self.next_ssn = self.next_ssn.max(last_ssn + 1);
+    }
+
+    fn n_bytes(&self) -> usize {
+        self.sets.values().map(|set| n_bytes(set.values())).sum()
+    }
+}
+
+#[test]
+fn test_ordered_reassembly_matches_the_model_in_any_arrival_order() {
+    for seed in 0..500 {
+        let mut rng = TestRng::new(seed);
+        let max_message_size = 5 + rng.below(8) as u32;
+        let mut rq = ReassemblyQueue::new(0, max_message_size);
+        let mut model = OrderedModel::default();
+
+        // Now and then two messages share an SSN, so that a set has a gap.
+        let shared = rng.below(12) as u16;
+        let ssn_of = |message: u16| {
+            if message == shared {
+                message + 1
+            } else {
+                message
+            }
+        };
+        for (step, chunk) in random_fragments(&mut rng, false, ssn_of)
+            .into_iter()
+            .enumerate()
+        {
+            let context = format!("seed {seed} step {step}");
+            if rng.below(15) == 0 {
+                let last_ssn = rng.below(12) as u16;
+                rq.forward_tsn_for_ordered(last_ssn);
+                model.forward_tsn(last_ssn);
+            }
+
+            let expected = model.push(chunk.clone(), max_message_size as usize);
+            assert_eq!(rq.push(chunk), expected, "{context}");
+            assert_eq!(rq.get_num_bytes(), model.n_bytes(), "{context}");
+            for set in &rq.ordered {
+                assert_eq!(set.n_bytes, set.len(), "{context}");
+            }
+
+            if rng.below(3) == 0 {
+                loop {
+                    let message = read_message(&mut rq);
+                    assert_eq!(message, model.read(), "{context}");
+                    if message.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(rq.next_ssn, model.next_ssn, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_ordered_set_is_found_half_the_ssn_space_away() -> Result<()> {
+    let fragment = |tsn, ssn, bits: &str| ChunkPayloadData {
+        tsn,
+        stream_sequence_number: ssn,
+        beginning_fragment: bits.contains('B'),
+        ending_fragment: bits.contains('E'),
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    };
+
+    // SSN 0 and SSN 32768 are neither before nor after each other.
+    let mut rq = ReassemblyQueue::new(0, 65536);
+    assert!(!rq.push(fragment(1, 0, "B"))?);
+    assert!(!rq.push(fragment(3, 32768, "B"))?);
+    assert!(rq.push(fragment(2, 0, "E"))?);
+    assert!(rq.push(fragment(4, 32768, "E"))?);
+    assert_eq!(rq.ordered.len(), 2);
+    assert_eq!(rq.get_num_bytes(), 4);
+    Ok(())
+}
+
+/// The work for an ordered fragment must not grow with the messages held.
+#[test]
+fn test_ordered_fragments_after_clearing_unsorted_sets() -> Result<()> {
+    let fragment = |tsn, ssn, bits: &str| ChunkPayloadData {
+        tsn,
+        stream_sequence_number: ssn,
+        beginning_fragment: bits.contains('B'),
+        ending_fragment: bits.contains('E'),
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    };
+    let mut rq = ReassemblyQueue::new(0, 65536);
+
+    // Two sets half the SSN space apart leave the sets unsorted. That must
+    // not outlast them.
+    assert!(!rq.push(fragment(1, 0, "B"))?);
+    assert!(!rq.push(fragment(2, 32768, "B"))?);
+    rq.forward_tsn_for_ordered(32768);
+    rq.forward_tsn_for_ordered(0);
+    assert!(rq.ordered.is_empty());
+
+    // The first fragments arrive from the middle SSN outwards, so that new
+    // sets go before the first one and after the last one in turn.
+    let n = 16u16;
+    let outwards = (0..n / 2).flat_map(|i| [n / 2 + i, n / 2 - 1 - i]);
+    for i in outwards {
+        assert!(!rq.push(fragment(10 + 2 * i as u32, 1 + i, "B"))?);
+    }
+    for i in (0..n).rev() {
+        assert!(rq.push(fragment(11 + 2 * i as u32, 1 + i, "E"))?);
+    }
+
+    for i in 0..n {
+        assert_eq!(rq.read().map(|message| message.ssn), Some(1 + i));
+    }
+    assert_eq!(rq.get_num_bytes(), 0);
+    Ok(())
+}
+
+/// Unordered fragments with TSNs half the TSN space apart, where TSN
+/// comparison stops being an order. Messages may then stay incomplete, but
+/// the queue must keep its runs and its byte count right.
+#[test]
+fn test_unordered_runs_hold_for_tsns_from_anywhere() -> Result<()> {
+    for seed in 0..300 {
+        let mut rng = TestRng::new(seed);
+        let mut rq = ReassemblyQueue::new(0, 16);
+        let mut sent = alloc::collections::BTreeSet::new();
+        let mut read = 0;
+
+        for step in 0..120 {
+            let context = format!("seed {seed} step {step}");
+            let tsn = (rng.below(4) as u32) << 30 | rng.below(24) as u32;
+            if rng.below(10) == 0 {
+                rq.forward_tsn_for_unordered(tsn);
+            } else if sent.insert(tsn) {
+                let _ = rq.push(ChunkPayloadData {
+                    tsn,
+                    unordered: true,
+                    beginning_fragment: rng.below(3) == 0,
+                    ending_fragment: rng.below(3) == 0,
+                    user_data: Bytes::from(vec![0; 1 + rng.below(3) as usize]),
+                    ..Default::default()
+                });
+            }
+            if rng.below(4) == 0 {
+                while let Some(message) = rq.read() {
+                    assert!(is_complete_chunk_sequence(&message.chunks), "{context}");
+                    read += message.len();
+                }
+            }
+
+            for run in &rq.unordered_chunks {
+                let follows = |pair: &[ChunkPayloadData]| {
+                    pair[0].tsn.wrapping_add(1) == pair[1].tsn
+                        && !pair[0].ending_fragment
+                        && !pair[1].beginning_fragment
+                };
+                assert!(!run.chunks.is_empty(), "{context}");
+                assert!(run.chunks.windows(2).all(follows), "{context}");
+                assert!(!run.is_complete(), "{context}");
+                assert_eq!(run.n_bytes, run.len(), "{context}");
+                assert!(run.n_bytes <= 16, "{context}");
+            }
+            let runs: usize = rq.unordered_chunks.iter().map(Chunks::len).sum();
+            let whole: usize = rq.unordered.iter().map(Chunks::len).sum();
+            assert_eq!(rq.get_num_bytes(), runs + whole, "{context}");
+        }
+        let _ = read;
+    }
+    Ok(())
+}
+
+///////////////////////////////////////////////////////////////////
+// runs of unordered fragments
+///////////////////////////////////////////////////////////////////
+
+/// An unordered chunk with the bits named in `bits`, "B", "E", "BE" or "".
+fn is_complete_chunk_sequence(chunks: &[ChunkPayloadData]) -> bool {
+    let follows = |pair: &[ChunkPayloadData]| pair[0].tsn.wrapping_add(1) == pair[1].tsn;
+    let has_beginning = chunks.first().is_some_and(|chunk| chunk.beginning_fragment);
+    let has_end = chunks.last().is_some_and(|chunk| chunk.ending_fragment);
+    has_beginning && has_end && chunks.windows(2).all(follows)
+}
+
+fn unordered_fragment(tsn: u32, bits: &str, user_data: &'static [u8]) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        unordered: true,
+        beginning_fragment: bits.contains('B'),
+        ending_fragment: bits.contains('E'),
+        user_data: Bytes::from_static(user_data),
+        ..Default::default()
+    }
+}
+
+fn run_tsns(rq: &ReassemblyQueue) -> Vec<Vec<u32>> {
+    let tsns = |run: &Chunks| run.chunks.iter().map(|c| c.tsn).collect();
+    rq.unordered_chunks.iter().map(tsns).collect()
+}
+
+#[test]
+fn test_unordered_fragments_join_the_runs_next_to_them() -> Result<()> {
+    let mut rq = ReassemblyQueue::new(0, 65536);
+
+    assert!(!rq.push(unordered_fragment(12, "", b"ef"))?);
+    assert!(!rq.push(unordered_fragment(10, "B", b"ab"))?);
+    assert_eq!(run_tsns(&rq), [vec![10], vec![12]]);
+    // A fragment on its own takes room for one chunk.
+    assert!(
+        rq.unordered_chunks
+            .iter()
+            .all(|run| run.chunks.capacity() == 1)
+    );
+
+    // Between two runs: one run is left.
+    assert!(!rq.push(unordered_fragment(11, "", b"cd"))?);
+    assert_eq!(run_tsns(&rq), [vec![10, 11, 12]]);
+    assert_eq!(rq.unordered_chunks[0].n_bytes, 6);
+
+    // After a run, and before one.
+    assert!(!rq.push(unordered_fragment(21, "", b"yz"))?);
+    assert!(!rq.push(unordered_fragment(20, "B", b"wx"))?);
+    assert_eq!(run_tsns(&rq), [vec![10, 11, 12], vec![20, 21]]);
+
+    assert!(rq.push(unordered_fragment(13, "E", b"gh"))?);
+    assert_eq!(run_tsns(&rq), [vec![20, 21]]);
+    assert_eq!(read_message(&mut rq).as_deref(), Some(&b"abcdefgh"[..]));
+    assert_eq!(rq.get_num_bytes(), 4);
+    Ok(())
+}
+
+#[test]
+fn test_unordered_runs_end_at_an_e_bit_and_start_at_a_b_bit() -> Result<()> {
+    let mut rq = ReassemblyQueue::new(0, 65536);
+
+    // TSN 10 ends a message whose beginning is missing; 11 begins the next.
+    assert!(!rq.push(unordered_fragment(10, "E", b"ab"))?);
+    assert!(!rq.push(unordered_fragment(11, "B", b"cd"))?);
+    assert!(!rq.push(unordered_fragment(13, "B", b"gh"))?);
+    assert_eq!(run_tsns(&rq), [vec![10], vec![11], vec![13]]);
+
+    // TSN 12 ends the message of 11 and stays out of the one that 13 begins.
+    assert!(rq.push(unordered_fragment(12, "E", b"ef"))?);
+    assert_eq!(run_tsns(&rq), [vec![10], vec![13]]);
+    assert_eq!(read_message(&mut rq).as_deref(), Some(&b"cdef"[..]));
+    Ok(())
+}
+
+#[test]
+fn test_unordered_message_in_one_chunk_skips_the_runs() -> Result<()> {
+    let mut rq = ReassemblyQueue::new(0, 4);
+
+    assert!(!rq.push(unordered_fragment(10, "B", b"ab"))?);
+    assert!(!rq.push(unordered_fragment(12, "", b"ef"))?);
+    assert!(rq.push(unordered_fragment(11, "BE", b"cd"))?);
+    assert_eq!(run_tsns(&rq), [vec![10], vec![12]]);
+    assert_eq!(read_message(&mut rq).as_deref(), Some(&b"cd"[..]));
+
+    assert_eq!(
+        rq.push(unordered_fragment(20, "BE", b"12345")),
+        Err(Error::ErrInboundPacketTooLarge)
+    );
+    assert_eq!(rq.get_num_bytes(), 4);
+    Ok(())
+}
+
+#[test]
+fn test_unordered_size_limit_counts_both_runs_a_chunk_joins() -> Result<()> {
+    let mut rq = ReassemblyQueue::new(0, 5);
+
+    assert!(!rq.push(unordered_fragment(10, "B", b"ab"))?);
+    assert!(!rq.push(unordered_fragment(12, "", b"ef"))?);
+    assert_eq!(
+        rq.push(unordered_fragment(11, "", b"cd")),
+        Err(Error::ErrInboundPacketTooLarge)
+    );
+    assert_eq!(run_tsns(&rq), [vec![10], vec![12]]);
+    assert_eq!(rq.get_num_bytes(), 4);
+
+    // One byte fits, and the message is whole with its last fragment.
+    assert!(!rq.push(unordered_fragment(11, "", b"c"))?);
+    assert_eq!(
+        rq.push(unordered_fragment(13, "E", b"g")),
+        Err(Error::ErrInboundPacketTooLarge)
+    );
+    assert_eq!(run_tsns(&rq), [vec![10, 11, 12]]);
+    assert_eq!(rq.get_num_bytes(), 5);
+    Ok(())
+}
+
+#[test]
+fn test_forward_tsn_for_unordered_cuts_the_front_of_a_run() -> Result<()> {
+    let mut rq = ReassemblyQueue::new(0, 65536);
+    for (tsn, bits) in [(10, "B"), (11, ""), (12, ""), (20, "B"), (21, "")] {
+        assert!(!rq.push(unordered_fragment(tsn, bits, b"ab"))?);
+    }
+
+    rq.forward_tsn_for_unordered(9);
+    assert_eq!(run_tsns(&rq), [vec![10, 11, 12], vec![20, 21]]);
+
+    rq.forward_tsn_for_unordered(11);
+    assert_eq!(run_tsns(&rq), [vec![12], vec![20, 21]]);
+    assert_eq!(rq.unordered_chunks[0].n_bytes, 2);
+    assert_eq!(rq.get_num_bytes(), 6);
+
+    // What is left of the first message cannot become whole any more.
+    assert!(!rq.push(unordered_fragment(13, "E", b"cd"))?);
+    assert_eq!(run_tsns(&rq), [vec![12, 13], vec![20, 21]]);
+
+    rq.forward_tsn_for_unordered(20);
+    assert_eq!(run_tsns(&rq), [vec![21]]);
+    assert_eq!(rq.get_num_bytes(), 2);
+    Ok(())
+}
+
+#[test]
+fn test_chunk_set_counts_its_bytes() {
+    let fragment = |tsn, n_bytes| make_payload(tsn, n_bytes);
+    let mut cset = Chunks::new(
+        0,
+        PayloadProtocolIdentifier::default(),
+        vec![fragment(5, 3)],
+    );
+    assert_eq!(cset.n_bytes, 3);
+
+    for (tsn, held) in [(7, 7), (4, 8), (6, 11), (5, 11), (7, 11), (8, 16)] {
+        cset.push(fragment(tsn, (tsn - 3) as usize));
+        assert_eq!(cset.n_bytes, held, "after TSN {tsn}");
+        assert_eq!(cset.n_bytes, cset.len());
+    }
+    let tsns: Vec<u32> = cset.chunks.iter().map(|c| c.tsn).collect();
+    assert_eq!(tsns, [4, 5, 6, 7, 8]);
+}
+
+///////////////////////////////////////////////////////////////////
+// cost per fragment
+///////////////////////////////////////////////////////////////////
+
+/// Fragment `i` of one message cut into `n` one-byte fragments.
+fn one_byte_fragment(i: u32, n: u32, unordered: bool) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn: 1000 + i,
+        unordered,
+        beginning_fragment: i == 0,
+        ending_fragment: i == n - 1,
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    }
+}
+
+/// Ordered and unordered messages become readable only after the final fragment.
+#[test]
+fn test_one_byte_fragments_become_readable_on_completion() {
+    let n = 16;
+    for unordered in [false, true] {
+        let mut rq = ReassemblyQueue::new(0, n);
+        for i in 0..n {
+            let complete = rq.push(one_byte_fragment(i, n, unordered)).unwrap();
+            assert_eq!(complete, i == n - 1);
+            assert_eq!(rq.is_readable(), complete);
+        }
+
+        assert_eq!(rq.read().unwrap().len(), n as usize);
+        assert_eq!(rq.get_num_bytes(), 0);
+    }
+}

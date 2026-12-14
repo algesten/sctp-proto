@@ -4264,8 +4264,9 @@ fn handle_init_test(name: &str, initial_state: AssociationState, expect_err: boo
         "{} should match",
         name
     );
-    assert_eq!(1001, a.my_max_num_outbound_streams, "{} should match", name);
-    assert_eq!(1002, a.my_max_num_inbound_streams, "{} should match", name);
+    // The peer sends on 1001 streams and accepts 1002.
+    assert_eq!(1001, a.my_max_num_inbound_streams, "{} should match", name);
+    assert_eq!(1002, a.my_max_num_outbound_streams, "{} should match", name);
     assert_eq!(5678, a.peer_verification_tag, "{} should match", name);
     assert_eq!(
         pkt.common_header.source_port, a.destination_port,
@@ -4561,17 +4562,15 @@ fn test_generate_out_of_band_init() {
 
     assert!(!parsed.is_ack, "Should be INIT, not INIT ACK");
     assert!(parsed.initiate_tag != 0, "Initiate tag should not be zero");
-    // Token always advertises u16::MAX for stream counts;
-    // actual limits are applied from TransportConfig during negotiation.
     assert_eq!(
         parsed.num_outbound_streams,
         u16::MAX,
-        "Outbound streams should always be u16::MAX in token"
+        "Outbound streams should be u16::MAX in the token"
     );
     assert_eq!(
         parsed.num_inbound_streams,
         u16::MAX,
-        "Inbound streams should always be u16::MAX in token"
+        "Inbound streams should use the default configured limit"
     );
     assert_eq!(
         parsed.advertised_receiver_window_credit,
@@ -4590,10 +4589,8 @@ fn test_generate_out_of_band_init_with_custom_config() {
     let init_bytes = generate_snap_token(&config).unwrap();
     let parsed = ChunkInit::unmarshal(&init_bytes).unwrap();
 
-    // Token always advertises u16::MAX for stream counts;
-    // actual limits are applied from TransportConfig during negotiation.
     assert_eq!(parsed.num_outbound_streams, u16::MAX);
-    assert_eq!(parsed.num_inbound_streams, u16::MAX);
+    assert_eq!(parsed.num_inbound_streams, 512);
     assert_eq!(parsed.advertised_receiver_window_credit, 2_000_000);
 }
 
@@ -4695,7 +4692,6 @@ fn test_out_of_band_association_stream_negotiation() {
             .with_max_num_inbound_streams(200),
     );
 
-    // Remote uses default config — token always advertises u16::MAX
     let remote_config = TransportConfig::default();
 
     let local_init_bytes = generate_snap_token(&config).unwrap();
@@ -4704,9 +4700,8 @@ fn test_out_of_band_association_stream_negotiation() {
     let local_init = ChunkInit::unmarshal(&local_init_bytes).unwrap();
     let remote_init = ChunkInit::unmarshal(&remote_init_bytes).unwrap();
 
-    // Token always advertises u16::MAX for stream counts
     assert_eq!(local_init.num_outbound_streams, u16::MAX);
-    assert_eq!(local_init.num_inbound_streams, u16::MAX);
+    assert_eq!(local_init.num_inbound_streams, 200);
     assert_eq!(remote_init.num_outbound_streams, u16::MAX);
     assert_eq!(remote_init.num_inbound_streams, u16::MAX);
 
@@ -4722,7 +4717,7 @@ fn test_out_of_band_association_stream_negotiation() {
     )
     .expect("Should create out-of-band init association");
 
-    // Stream limits should be clamped by the local config, since the
+    // The outbound limit should be clamped by the local config, since the
     // remote token always offers u16::MAX.
     // my_max_num_outbound_streams = min(config.max_out=100, remote_in=MAX) = 100
     assert_eq!(
@@ -4730,11 +4725,58 @@ fn test_out_of_band_association_stream_negotiation() {
         "Outbound streams should be clamped by local config"
     );
 
-    // my_max_num_inbound_streams = min(config.max_in=200, remote_out=MAX) = 200
     assert_eq!(
         assoc.my_max_num_inbound_streams, 200,
-        "Inbound streams should be clamped by local config"
+        "Inbound streams should follow the local token"
     );
+}
+
+/// The peer is held to the inbound stream count in the local token, which is
+/// the only count it was given, and to the outbound count in its own token.
+#[test]
+fn test_out_of_band_inbound_streams_follow_the_tokens() -> Result<()> {
+    let remote_addr: SocketAddr = "192.168.1.1:5000".parse().unwrap();
+    let association = |config: TransportConfig, local_inbound: u16, remote_outbound: u16| {
+        let token = |config: &TransportConfig| {
+            ChunkInit::unmarshal(&generate_snap_token(config).unwrap()).unwrap()
+        };
+        let local_init = ChunkInit {
+            num_inbound_streams: local_inbound,
+            ..token(&config)
+        };
+        let remote_init = ChunkInit {
+            num_outbound_streams: remote_outbound,
+            ..token(&TransportConfig::default())
+        };
+        Association::new_with_out_of_band_init(
+            Arc::new(config),
+            1200,
+            remote_addr,
+            None,
+            local_init,
+            remote_init,
+        )
+    };
+
+    // A token that accepts 65,535 streams, with a config that says 4.
+    let config = TransportConfig::default().with_max_num_inbound_streams(4);
+    let mut a = association(config, u16::MAX, u16::MAX)?;
+    let tsn = a.peer_last_tsn;
+    let reply = a.handle_data(&one_byte_stream_message(tsn + 1, 10, 0))?;
+    assert!(error_causes(&reply).is_empty());
+    assert!(a.streams.contains_key(&10));
+
+    // A token that accepts 4 streams, then a peer that sends on 4 streams.
+    for (local_inbound, remote_outbound) in [(4, u16::MAX), (u16::MAX, 4)] {
+        let mut a = association(TransportConfig::default(), local_inbound, remote_outbound)?;
+        let tsn = a.peer_last_tsn;
+        let reply = a.handle_data(&one_byte_stream_message(tsn + 1, 3, 0))?;
+        assert!(error_causes(&reply).is_empty());
+        let reply = a.handle_data(&one_byte_stream_message(tsn + 2, 4, 0))?;
+        assert_eq!(error_causes(&reply), [(1, vec![0, 4, 0, 0])]);
+        assert_eq!(a.streams.len(), 1);
+    }
+    Ok(())
 }
 
 #[test]
@@ -6440,4 +6482,486 @@ fn cyclic_ssn_packet(user_data: &Bytes) -> Result<Packet> {
     };
     // Through the wire format, as the peer's bytes arrive.
     Packet::unmarshal(&packet.marshal()?)
+}
+
+/// A whole one-byte ordered message.
+fn one_byte_stream_message(tsn: u32, stream_identifier: StreamId, ssn: u16) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        stream_identifier,
+        stream_sequence_number: ssn,
+        beginning_fragment: true,
+        ending_fragment: true,
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    }
+}
+
+/// What the reassembly queues of all streams hold, counted stream by stream.
+fn bytes_in_reassembly_queues(a: &Association) -> usize {
+    let held = |s: &StreamState| s.get_num_bytes_in_reassembly_queue();
+    a.streams.values().map(held).sum()
+}
+
+#[test]
+fn test_receive_credit_follows_the_reassembly_queues() {
+    for seed in 0..300u64 {
+        // xorshift64
+        let mut state = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+
+        let mut a = Association {
+            state: AssociationState::Established,
+            max_receive_buffer_size: 256,
+            max_receive_message_size: 24,
+            max_payload_size: 1200,
+            use_forward_tsn: true,
+            ..Default::default()
+        };
+        let mut tsn = 0;
+
+        for step in 0..150 {
+            let stream_identifier = below(3) as StreamId;
+            let failed = match below(12) {
+                0..=6 => {
+                    // now and then a TSN is skipped and comes later, or never
+                    tsn += 1;
+                    let late = below(6) == 0;
+                    tsn += u32::from(late);
+                    a.handle_data(&ChunkPayloadData {
+                        tsn: if below(8) == 0 { tsn - 1 } else { tsn },
+                        stream_identifier,
+                        stream_sequence_number: below(6) as u16,
+                        unordered: below(3) == 0,
+                        beginning_fragment: below(2) == 0,
+                        ending_fragment: below(2) == 0,
+                        user_data: Bytes::from(vec![0; 1 + below(8) as usize]),
+                        ..Default::default()
+                    })
+                    .is_err()
+                }
+                7..=8 => {
+                    if let Ok(mut stream) = a.stream(stream_identifier) {
+                        let _ = stream.read();
+                    }
+                    false
+                }
+                9 => a
+                    .handle_forward_tsn(&ChunkForwardTsn {
+                        new_cumulative_tsn: a.peer_last_tsn + below(4) as u32,
+                        streams: vec![ChunkForwardTsnStream {
+                            identifier: stream_identifier,
+                            sequence: below(6) as u16,
+                        }],
+                    })
+                    .is_err(),
+                10 => {
+                    let reset: Box<dyn Param + Send + Sync> = Box::new(ParamOutgoingResetRequest {
+                        reconfig_request_sequence_number: step,
+                        reconfig_response_sequence_number: u32::MAX,
+                        sender_last_tsn: tsn + below(3) as u32,
+                        stream_identifiers: vec![stream_identifier],
+                    });
+                    a.handle_reconfig_param(&reset, &mut vec![]).is_err()
+                }
+                _ => {
+                    if let Ok(mut stream) = a.stream(stream_identifier) {
+                        let _ = stream.stop();
+                    }
+                    false
+                }
+            };
+
+            let held = bytes_in_reassembly_queues(&a);
+            assert_eq!(
+                a.reassembly_bytes.load(Ordering::Relaxed),
+                held,
+                "seed {seed} step {step}"
+            );
+            // Not after every step, so that the stream it remembers as
+            // readable is often one that has been read or reset since.
+            if below(3) == 0 {
+                let readable = |s: &StreamState| {
+                    matches!(
+                        s.state,
+                        RecvSendState::Readable | RecvSendState::ReadWritable
+                    ) && s.reassembly_queue.is_readable()
+                };
+                let exhausted = a.get_my_receiver_window_credit() == 0
+                    && (held > 0 || !a.deferred_reset_data.is_empty())
+                    && a.payload_queue.is_empty()
+                    && !a.streams.values().any(readable);
+                assert_eq!(
+                    a.receive_capacity_exhausted(),
+                    exhausted,
+                    "seed {seed} step {step}"
+                );
+            }
+            let deferred: usize = a
+                .deferred_reset_data
+                .values()
+                .map(|chunk| chunk.user_data.len())
+                .sum();
+            assert_eq!(
+                a.get_my_receiver_window_credit() as usize,
+                256usize.saturating_sub(held + deferred),
+                "seed {seed} step {step}"
+            );
+
+            // the association does not go on after an error
+            if failed || a.state != AssociationState::Established {
+                break;
+            }
+        }
+
+        // Streams that go away give their bytes back.
+        a.streams.clear();
+        assert_eq!(a.reassembly_bytes.load(Ordering::Relaxed), 0, "seed {seed}");
+    }
+}
+
+/// The causes of the ERROR chunks in `packets`, as cause code and value.
+fn error_causes(packets: &[Packet]) -> Vec<(u16, Vec<u8>)> {
+    let chunks = packets.iter().flat_map(|packet| &packet.chunks);
+    chunks
+        .filter_map(|chunk| chunk.as_any().downcast_ref::<ChunkError>())
+        .flat_map(|error| &error.error_causes)
+        .map(|cause| (cause.code.0, cause.raw.to_vec()))
+        .collect()
+}
+
+#[test]
+fn test_data_on_stream_outside_the_inbound_range_is_refused() -> Result<()> {
+    let mut a = create_association(TransportConfig::default().with_max_num_inbound_streams(4));
+    a.state = AssociationState::Established;
+    let tsn = a.peer_last_tsn;
+
+    // Stream 3 is the last of the four.
+    let reply = a.handle_data(&one_byte_stream_message(tsn + 1, 3, 0))?;
+    assert!(error_causes(&reply).is_empty());
+    assert!(a.streams.contains_key(&3));
+    let credit = a.get_my_receiver_window_credit();
+    let events = a.events.len();
+
+    // Stream 4: no stream, no event, nothing held. The TSN is the next one,
+    // so the SACK covers it.
+    a.handle_chunk_start();
+    let reply = a.handle_data(&one_byte_stream_message(tsn + 2, 4, 0))?;
+    assert_eq!(error_causes(&reply), [(1, vec![0, 4, 0, 0])]);
+    assert_eq!(a.streams.len(), 1);
+    assert_eq!(a.stream_queue.len(), 1);
+    assert_eq!(a.events.len(), events);
+    assert_eq!(a.get_my_receiver_window_credit(), credit);
+    assert_eq!(a.peer_last_tsn, tsn + 2);
+    // The SACK follows the usual rules, as for any other DATA chunk.
+    assert!(a.delayed_ack_triggered && !a.immediate_ack_triggered);
+
+    // Past a gap the chunk leaves no record and gets no ERROR chunk, however
+    // many arrive.
+    for late in 4..100 {
+        a.handle_chunk_start();
+        let reply = a.handle_data(&one_byte_stream_message(tsn + late, 0x1234, 0))?;
+        assert!(reply.is_empty());
+    }
+    assert_eq!(a.peer_last_tsn, tsn + 2);
+    assert!(a.payload_queue.is_empty());
+    assert_eq!(a.streams.len(), 1);
+
+    // Once the gap is closed the peer's retransmission is acknowledged and
+    // answered. The chunk asks for a SACK at once and gets it.
+    a.handle_chunk_start();
+    a.handle_data(&one_byte_stream_message(tsn + 3, 3, 1))?;
+    let reply = a.handle_data(&ChunkPayloadData {
+        immediate_sack: true,
+        ..one_byte_stream_message(tsn + 4, 4, 0)
+    })?;
+    assert_eq!(error_causes(&reply), [(1, vec![0, 4, 0, 0])]);
+    assert_eq!(a.peer_last_tsn, tsn + 4);
+    assert!(a.immediate_ack_triggered);
+
+    // One that was acknowledged before gets no ERROR chunk again.
+    a.handle_chunk_start();
+    let reply = a.handle_data(&one_byte_stream_message(tsn + 2, 4, 0))?;
+    assert!(reply.is_empty());
+    assert_eq!(a.peer_last_tsn, tsn + 4);
+    assert!(a.payload_queue.is_empty());
+    Ok(())
+}
+
+/// A packet that arrives again and again draws one ERROR chunk, and as many
+/// SACKs as any other repeated DATA would.
+#[test]
+fn test_repeated_data_on_an_invalid_stream_gets_one_error_chunk() -> Result<()> {
+    let mut a = create_association(TransportConfig::default().with_max_num_inbound_streams(4));
+    a.state = AssociationState::Established;
+    a.control_queue.clear(); // the INIT of a new association
+    let now = Instant::now();
+    while a.poll_transmit(now).is_some() {}
+
+    let repeat = |a: &mut Association, stream_identifier: u16| -> Result<(usize, usize)> {
+        let raw = Packet {
+            common_header: CommonHeader {
+                source_port: 5000,
+                destination_port: 5000,
+                verification_tag: a.my_verification_tag,
+            },
+            chunks: vec![Box::new(one_byte_stream_message(
+                a.peer_last_tsn + 1,
+                stream_identifier,
+                0,
+            ))],
+        }
+        .marshal()?;
+        let (mut errors, mut datagrams) = (0, 0);
+        for _ in 0..20 {
+            a.handle_inbound(Packet::unmarshal(&raw)?, now)?;
+            while let Some(transmit) = a.poll_transmit(now) {
+                let Payload::RawEncode(contents) = transmit.payload else {
+                    continue;
+                };
+                for content in contents {
+                    datagrams += 1;
+                    let chunks = Packet::unmarshal(&content)?.chunks;
+                    let is_error = chunks.iter().filter(|c| c.as_any().is::<ChunkError>());
+                    errors += is_error.count();
+                }
+            }
+        }
+        Ok((errors, datagrams))
+    };
+
+    let (errors, on_valid_stream) = repeat(&mut a, 3)?;
+    assert_eq!(errors, 0);
+    let (errors, on_invalid_stream) = repeat(&mut a, 4)?;
+    assert_eq!(errors, 1);
+    assert_eq!(on_invalid_stream, on_valid_stream + 1);
+    Ok(())
+}
+
+/// A packet full of DATA chunks on invalid streams is answered with one
+/// ERROR chunk, and all its TSNs are acknowledged.
+#[test]
+fn test_one_error_chunk_answers_a_packet_of_data_on_invalid_streams() -> Result<()> {
+    let mut a = create_association(TransportConfig::default().with_max_num_inbound_streams(4));
+    a.state = AssociationState::Established;
+    a.control_queue.clear(); // the INIT of a new association
+    let now = Instant::now();
+    let mut tsn = a.peer_last_tsn;
+
+    let packet_for_streams = |tsn: &mut u32, streams: core::ops::Range<u16>| {
+        let mut packet = Packet {
+            common_header: CommonHeader {
+                source_port: 5000,
+                destination_port: 5000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for stream_identifier in streams {
+            *tsn += 1;
+            let chunk = one_byte_stream_message(*tsn, stream_identifier, 0);
+            packet.chunks.push(Box::new(chunk));
+        }
+        packet
+    };
+
+    let packet = packet_for_streams(&mut tsn, 4..64);
+    a.handle_inbound(packet, now)?;
+    let replies: Vec<Packet> = a.control_queue.drain(..).collect();
+    assert_eq!(error_causes(&replies), [(1, vec![0, 4, 0, 0])]);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(a.peer_last_tsn, tsn);
+    assert!(a.streams.is_empty());
+    assert_eq!(a.ack_state, AckState::Delay);
+
+    // The next packet is answered again. DATA on a valid stream in it is
+    // delivered as usual.
+    let packet = packet_for_streams(&mut tsn, 3..6);
+    a.handle_inbound(packet, now)?;
+    let replies: Vec<Packet> = a.control_queue.drain(..).collect();
+    assert_eq!(error_causes(&replies), [(1, vec![0, 4, 0, 0])]);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(a.peer_last_tsn, tsn);
+    assert_eq!(a.streams.len(), 1);
+    assert!(a.stream(3)?.read()?.is_some());
+
+    // A chunk that was acknowledged before does not use up the answer. The
+    // ERROR chunk names the stream of the new chunk behind it.
+    let mut packet = packet_for_streams(&mut tsn, 7..8);
+    packet
+        .chunks
+        .insert(0, Box::new(one_byte_stream_message(tsn - 1, 9, 0)));
+    a.handle_inbound(packet, now)?;
+    let replies: Vec<Packet> = a.control_queue.drain(..).collect();
+    assert_eq!(error_causes(&replies), [(1, vec![0, 7, 0, 0])]);
+    assert_eq!(a.peer_last_tsn, tsn);
+    Ok(())
+}
+
+#[test]
+fn test_default_inbound_range_ends_at_stream_65534() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.state = AssociationState::Established;
+    let tsn = a.peer_last_tsn;
+
+    let reply = a.handle_data(&one_byte_stream_message(tsn + 1, 65534, 0))?;
+    assert!(error_causes(&reply).is_empty());
+    assert!(a.streams.contains_key(&65534));
+
+    let reply = a.handle_data(&one_byte_stream_message(tsn + 2, 65535, 0))?;
+    assert_eq!(error_causes(&reply), [(1, vec![0xff, 0xff, 0, 0])]);
+    assert_eq!(a.streams.len(), 1);
+    Ok(())
+}
+
+/// Each direction gets as many streams as its sender asks for, up to what its
+/// receiver accepts. `local` and `peer` are (outbound, inbound) counts.
+#[test]
+fn test_stream_counts_pair_a_sender_with_its_receiver() -> Result<()> {
+    let now = Instant::now();
+    let cases = [
+        // local, peer, negotiated local (outbound, inbound)
+        ((20, 10), (15, 5), (5, 10)),
+        ((20, 10), (3, 30), (20, 3)),
+        ((7, 7), (7, 7), (7, 7)),
+        ((u16::MAX, u16::MAX), (1024, 2048), (2048, 1024)),
+    ];
+
+    for (local, peer, negotiated) in cases {
+        let config = || {
+            TransportConfig::default()
+                .with_max_num_outbound_streams(local.0)
+                .with_max_num_inbound_streams(local.1)
+        };
+        let from_peer = |a: &Association, is_ack: bool| {
+            let packet = Packet {
+                common_header: CommonHeader {
+                    source_port: a.destination_port,
+                    destination_port: a.source_port,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut init = ChunkInit {
+                is_ack,
+                initial_tsn: 1234,
+                num_outbound_streams: peer.0,
+                num_inbound_streams: peer.1,
+                initiate_tag: 5678,
+                advertised_receiver_window_credit: 512 * 1024,
+                ..Default::default()
+            };
+            if is_ack {
+                init.params = vec![Box::new(ParamStateCookie::new())];
+            }
+            (packet, init)
+        };
+        let counts =
+            |a: &Association| (a.my_max_num_outbound_streams, a.my_max_num_inbound_streams);
+
+        // The INIT ACK tells the peer the counts in use.
+        let mut a = create_association(config());
+        let (packet, init) = from_peer(&a, false);
+        let reply = a.handle_init(&packet, &init)?;
+        assert_eq!(counts(&a), negotiated, "INIT {local:?} {peer:?}");
+        let init_ack = reply[0].chunks[0]
+            .as_any()
+            .downcast_ref::<ChunkInit>()
+            .unwrap();
+        assert_eq!(
+            (init_ack.num_outbound_streams, init_ack.num_inbound_streams),
+            negotiated
+        );
+
+        let mut a = create_association(config());
+        a.set_state(AssociationState::CookieWait);
+        let (packet, init_ack) = from_peer(&a, true);
+        a.handle_init_ack(&packet, &init_ack, now)?;
+        assert_eq!(counts(&a), negotiated, "INIT ACK {local:?} {peer:?}");
+
+        // DATA is checked against the negotiated inbound count.
+        a.state = AssociationState::Established;
+        let tsn = a.peer_last_tsn;
+        let inbound = negotiated.1;
+        let reply = a.handle_data(&one_byte_stream_message(tsn + 1, inbound - 1, 0))?;
+        assert!(error_causes(&reply).is_empty());
+        let reply = a.handle_data(&one_byte_stream_message(tsn + 2, inbound, 0))?;
+        assert_eq!(error_causes(&reply).len(), 1);
+    }
+    Ok(())
+}
+
+/// An association whose receive window is full to the byte, and the last
+/// TSN the peer used. Every stream holds the first fragment of a message.
+/// The stream that a walk over the streams reaches last also holds a whole
+/// unordered message, which nobody reads.
+fn association_with_a_full_window(streams: u16) -> Result<(Association, u32)> {
+    let window = u32::from(streams) + 1;
+    let config = TransportConfig::default().with_max_receive_buffer_size(window);
+    let mut a = create_association(config);
+    a.state = AssociationState::Established;
+    let mut tsn = a.peer_last_tsn;
+    for id in 0..streams {
+        tsn += 1;
+        a.handle_data(&ChunkPayloadData {
+            ending_fragment: false,
+            ..one_byte_stream_message(tsn, id, 0)
+        })?;
+    }
+    let last = *a.streams.keys().last().unwrap();
+    tsn += 1;
+    a.handle_data(&ChunkPayloadData {
+        unordered: true,
+        ..one_byte_stream_message(tsn, last, 0)
+    })?;
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+    Ok((a, tsn))
+}
+
+/// DATA that finds the window full is dropped until there is room to receive it.
+#[test]
+fn test_full_receive_window_tracks_readable_streams() -> Result<()> {
+    let (mut a, mut tsn) = association_with_a_full_window(4)?;
+    let peer_last_tsn = a.peer_last_tsn;
+
+    for _ in 0..2 {
+        tsn += 1;
+        a.handle_data(&one_byte_stream_message(tsn, 0, 1))?;
+    }
+
+    assert_eq!(a.peer_last_tsn, peer_last_tsn);
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+
+    // The same when the message to read is on another stream every time:
+    // the application reads it, the peer fills the window with a message on
+    // the other stream and sends a chunk that is dropped.
+    let ids: Vec<StreamId> = a.streams.keys().copied().collect();
+    for round in 0..4 {
+        let readable = a.readable_stream.unwrap();
+        assert!(a.stream(readable)?.read()?.is_some());
+        a.handle_data(&ChunkPayloadData {
+            unordered: true,
+            ..one_byte_stream_message(a.peer_last_tsn + 1, ids[ids.len() - 1 - round % 2], 0)
+        })?;
+        tsn += 1;
+        a.handle_data(&one_byte_stream_message(tsn, 0, 1))?;
+    }
+
+    // Once that message is read, the next chunk fills the window with data
+    // that nothing can complete, and the stream remembered as readable must
+    // not hide that.
+    let readable = a.readable_stream.unwrap();
+    assert!(a.stream(readable)?.read()?.is_some());
+    assert_eq!(a.get_my_receiver_window_credit(), 1);
+    let in_order = one_byte_stream_message(a.peer_last_tsn + 1, 0, 1);
+    assert_eq!(
+        a.handle_data(&in_order).err(),
+        Some(Error::ErrReceiveBufferExhausted)
+    );
+    Ok(())
 }

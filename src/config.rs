@@ -417,8 +417,8 @@ impl ClientConfig {
 /// Creates a serialized SCTP INIT **chunk** (not a full SCTP packet — no
 /// common header or IP/UDP framing) with random `initiate_tag` and
 /// `initial_tsn` values, using the receiver window from the provided
-/// [`TransportConfig`]. Stream counts are set to `u16::MAX` so that the
-/// actual limit is determined by the peer's offer during negotiation.
+/// [`TransportConfig`]. The inbound stream count uses the configured limit
+/// so the peer can honor it. The outbound stream count is set to `u16::MAX`.
 ///
 /// The returned bytes are suitable for exchange via a signaling channel
 /// (e.g., SDP `a=sctp-init`) as described in
@@ -435,7 +435,7 @@ pub fn generate_snap_token(config: &TransportConfig) -> Result<Bytes, crate::err
         initiate_tag: random_nonzero_u32().get(),
         initial_tsn: random_nonzero_u32().get(),
         num_outbound_streams: u16::MAX,
-        num_inbound_streams: u16::MAX,
+        num_inbound_streams: config.max_num_inbound_streams(),
         advertised_receiver_window_credit: config.max_receive_buffer_size(),
         ..Default::default()
     };

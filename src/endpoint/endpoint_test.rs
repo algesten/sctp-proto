@@ -4170,6 +4170,68 @@ fn test_snap_association_drains_cleanly() {
     );
 }
 
+/// A server that accepts four inbound streams answers DATA on stream 4 with
+/// a SACK and an ERROR chunk, and opens no stream for it.
+#[test]
+fn test_data_outside_the_inbound_stream_count_gets_an_error_chunk() -> Result<()> {
+    let mut pair = Pair::new(
+        Arc::new(EndpointConfig::default()),
+        ServerConfig {
+            transport: Arc::new(TransportConfig::default().with_max_num_inbound_streams(4)),
+            ..Default::default()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 3)?;
+
+    // Nothing holds the client to the count the server gave it.
+    let client = pair.client_conn_mut(client_ch);
+    client
+        .open_stream(4, PayloadProtocolIdentifier::Binary)?
+        .write_sctp(
+            &Bytes::from_static(b"ABC"),
+            PayloadProtocolIdentifier::Binary,
+        )?;
+    pair.drive_client();
+    let mut sent = vec![];
+    for (_, _, raw) in &pair.server.inbound {
+        for chunk in Packet::unmarshal(raw)?.chunks {
+            if let Some(data) = chunk.as_any().downcast_ref::<ChunkPayloadData>() {
+                sent.push((data.stream_identifier, data.tsn));
+            }
+        }
+    }
+    let [(4, tsn)] = sent[..] else {
+        panic!("expected one DATA chunk on stream 4, got {sent:?}");
+    };
+    // The ERROR chunk leaves at once, the SACK when the ack timer fires.
+    pair.drive_server();
+    pair.time = pair.server.next_wakeup().expect("ack timer");
+    pair.drive_server();
+
+    let mut causes = vec![];
+    let mut acked = vec![];
+    for (_, _, raw) in &pair.client.inbound {
+        for chunk in Packet::unmarshal(raw)?.chunks {
+            if let Some(error) = chunk.as_any().downcast_ref::<ChunkError>() {
+                let cause = |c: &crate::chunk::ErrorCause| (c.code.0, c.raw.to_vec());
+                causes.extend(error.error_causes.iter().map(cause));
+            }
+            if let Some(sack) = chunk.as_any().downcast_ref::<ChunkSelectiveAck>() {
+                acked.push(sack.cumulative_tsn_ack);
+            }
+        }
+    }
+    assert_eq!(causes, [(1, vec![0, 4, 0, 0])]);
+    assert_eq!(acked, [tsn]);
+
+    let server = pair.server_conn_mut(server_ch);
+    assert_eq!(server.state(), AssociationState::Established);
+    assert!(!server.streams.contains_key(&4));
+    assert!(server.accept_stream().is_none());
+    Ok(())
+}
+
 #[test]
 #[ignore = "manual end-to-end transfer measurement"]
 fn measure_queue_transfer() {

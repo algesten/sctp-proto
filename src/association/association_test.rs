@@ -4562,17 +4562,15 @@ fn test_generate_out_of_band_init() {
 
     assert!(!parsed.is_ack, "Should be INIT, not INIT ACK");
     assert!(parsed.initiate_tag != 0, "Initiate tag should not be zero");
-    // Token always advertises u16::MAX for stream counts;
-    // actual limits are applied from TransportConfig during negotiation.
     assert_eq!(
         parsed.num_outbound_streams,
         u16::MAX,
-        "Outbound streams should always be u16::MAX in token"
+        "Outbound streams should be u16::MAX in the token"
     );
     assert_eq!(
         parsed.num_inbound_streams,
         u16::MAX,
-        "Inbound streams should always be u16::MAX in token"
+        "Inbound streams should use the default configured limit"
     );
     assert_eq!(
         parsed.advertised_receiver_window_credit,
@@ -4591,10 +4589,8 @@ fn test_generate_out_of_band_init_with_custom_config() {
     let init_bytes = generate_snap_token(&config).unwrap();
     let parsed = ChunkInit::unmarshal(&init_bytes).unwrap();
 
-    // Token always advertises u16::MAX for stream counts;
-    // actual limits are applied from TransportConfig during negotiation.
     assert_eq!(parsed.num_outbound_streams, u16::MAX);
-    assert_eq!(parsed.num_inbound_streams, u16::MAX);
+    assert_eq!(parsed.num_inbound_streams, 512);
     assert_eq!(parsed.advertised_receiver_window_credit, 2_000_000);
 }
 

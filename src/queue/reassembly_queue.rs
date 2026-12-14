@@ -4,8 +4,10 @@ use crate::error::{Error, Result};
 use crate::util::*;
 
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// A chunk of data from the stream
 #[derive(Debug, PartialEq)]
@@ -175,7 +177,15 @@ pub(crate) struct ReassemblyQueue {
     /// next one starts at a B fragment, so a run holds one message at most.
     pub(crate) unordered_chunks: VecDeque<Chunks>,
     pub(crate) n_bytes: usize,
+    /// `n_bytes` of this queue and of every queue that shares the counter.
+    total_bytes: Arc<AtomicUsize>,
     pub(crate) max_message_size: u32,
+}
+
+impl Drop for ReassemblyQueue {
+    fn drop(&mut self) {
+        self.total_bytes.fetch_sub(self.n_bytes, Ordering::Relaxed);
+    }
 }
 
 impl ReassemblyQueue {
@@ -193,8 +203,16 @@ impl ReassemblyQueue {
             unordered: VecDeque::new(),
             unordered_chunks: VecDeque::new(),
             n_bytes: 0,
+            total_bytes: Arc::default(),
             max_message_size,
         }
+    }
+
+    /// Counts the bytes of this queue in `total` as well, so that the owner
+    /// of several queues knows what they hold together without asking each.
+    pub(crate) fn counted_in(mut self, total: Arc<AtomicUsize>) -> Self {
+        self.total_bytes = total;
+        self
     }
 
     pub(crate) fn push(&mut self, chunk: ChunkPayloadData) -> Result<bool> {
@@ -211,7 +229,7 @@ impl ReassemblyQueue {
                 if size > max_size {
                     return Err(Error::ErrInboundPacketTooLarge);
                 }
-                self.n_bytes += size;
+                self.add_num_bytes(size);
                 self.unordered
                     .push_back(Chunks::new(0, chunk.payload_type, vec![chunk]));
                 return Ok(true);
@@ -244,7 +262,7 @@ impl ReassemblyQueue {
             if message_size > max_size {
                 return Err(Error::ErrInboundPacketTooLarge);
             }
-            self.n_bytes += size;
+            self.add_num_bytes(size);
 
             // From here on `at` is the run that takes the chunk.
             let runs = &mut self.unordered_chunks;
@@ -295,7 +313,7 @@ impl ReassemblyQueue {
                 return Ok(false);
             }
 
-            self.n_bytes += size;
+            self.add_num_bytes(size);
 
             let at = found.unwrap_or_else(|| {
                 // The sets stay sorted when the new SSN is less than half
@@ -525,12 +543,15 @@ impl ReassemblyQueue {
         }
     }
 
+    fn add_num_bytes(&mut self, n_bytes: usize) {
+        self.n_bytes += n_bytes;
+        self.total_bytes.fetch_add(n_bytes, Ordering::Relaxed);
+    }
+
     pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
-        if self.n_bytes >= n_bytes {
-            self.n_bytes -= n_bytes;
-        } else {
-            self.n_bytes = 0;
-        }
+        let n_bytes = n_bytes.min(self.n_bytes);
+        self.n_bytes -= n_bytes;
+        self.total_bytes.fetch_sub(n_bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn get_num_bytes(&self) -> usize {

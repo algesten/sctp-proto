@@ -625,7 +625,7 @@ impl StreamState {
         side: Side,
         stream_identifier: StreamId,
         max_payload_size: u32,
-        max_receive_message_size: u32,
+        reassembly_queue: ReassemblyQueue,
         default_payload_type: PayloadProtocolIdentifier,
     ) -> Self {
         StreamState {
@@ -638,7 +638,7 @@ impl StreamState {
             stream_identifier,
             max_payload_size,
             default_payload_type,
-            reassembly_queue: ReassemblyQueue::new(stream_identifier, max_receive_message_size),
+            reassembly_queue,
             sequence_number: 0,
             state: RecvSendState::ReadWritable,
             unordered: false,

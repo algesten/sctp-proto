@@ -133,6 +133,19 @@ impl Chunks {
         self.is_complete()
     }
 
+    /// Takes the chunk with the highest TSN out again, if that TSN is `tsn`.
+    fn take_last(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
+        if self.chunks.last()?.tsn != tsn {
+            return None;
+        }
+        let chunk = self.chunks.pop()?;
+        if let Some(before) = self.chunks.last() {
+            self.n_gaps -= usize::from(before.tsn.wrapping_add(1) != tsn);
+        }
+        self.n_bytes -= chunk.user_data.len();
+        Some(chunk)
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         // A complete set begins with a B fragment, ends with an E fragment
         // and each chunk in between carries the TSN after the one before it
@@ -585,6 +598,36 @@ impl ReassemblyQueue {
         if let Some(total) = &self.total_bytes {
             total.fetch_add(n_bytes, Ordering::Relaxed);
         }
+    }
+
+    /// Gives up one unread chunk and returns the size of its user data. The
+    /// chunk has to carry the highest TSN held of its message, which it does
+    /// when chunks are given up from the highest TSN down. `None` if it is
+    /// not held that way. Complete unordered messages are left alone, they
+    /// are ready to read.
+    pub(crate) fn evict(&mut self, tsn: u32, ssn: u16, unordered: bool) -> Option<usize> {
+        let (sets, at) = if unordered {
+            // The last run that starts at or before this TSN.
+            let runs = &mut self.unordered_chunks;
+            let after = runs.partition_point(|run| sna32lte(run.chunks[0].tsn, tsn));
+            (runs, after.checked_sub(1)?)
+        } else {
+            // As in `push`, every set is looked at when they are not sorted.
+            let at = if self.ordered_is_sorted {
+                self.ordered.partition_point(|s| sna16lt(s.ssn, ssn))
+            } else {
+                self.ordered.iter().position(|s| s.ssn == ssn)?
+            };
+            (&mut self.ordered, at)
+        };
+        let set = sets.get_mut(at).filter(|s| unordered || s.ssn == ssn)?;
+        let size = set.take_last(tsn)?.user_data.len();
+        if set.chunks.is_empty() {
+            sets.remove(at);
+        }
+        self.subtract_num_bytes(size);
+        self.subtract_num_chunks(1);
+        Some(size)
     }
 
     pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {

@@ -2241,3 +2241,98 @@ fn test_reassembly_queue_counts_chunks() -> Result<()> {
     assert_eq!(rq.get_num_bytes(), 0);
     Ok(())
 }
+
+#[test]
+fn test_reassembly_queue_evicts_unread_chunks() -> Result<()> {
+    let mut rq = ReassemblyQueue::new(0, 65536);
+    let chunk = |tsn: u32, ssn: u16, unordered: bool, first: bool, last: bool| ChunkPayloadData {
+        tsn,
+        stream_sequence_number: ssn,
+        unordered,
+        beginning_fragment: first,
+        ending_fragment: last,
+        user_data: Bytes::from_static(b"xy"),
+        ..Default::default()
+    };
+
+    // An ordered message waiting behind SSN 0. Only its highest TSN can go.
+    // Giving up one fragment leaves the other, giving up both removes the
+    // message.
+    rq.push(chunk(2, 1, false, true, false))?;
+    assert!(rq.push(chunk(3, 1, false, false, true))?);
+    assert_eq!(rq.evict(2, 1, false), None);
+    assert_eq!(rq.evict(3, 1, false), Some(2));
+    assert_eq!(rq.evict(3, 1, false), None);
+    assert!(!rq.ordered[0].is_complete());
+    assert_eq!((rq.n_chunks, rq.get_num_bytes()), (1, 2));
+    assert_eq!(rq.evict(2, 1, false), Some(2));
+    assert!(rq.ordered.is_empty());
+
+    // The fragment can be stored again afterwards.
+    rq.push(chunk(3, 1, false, false, true))?;
+    assert_eq!((rq.n_chunks, rq.get_num_bytes()), (1, 2));
+    assert_eq!(rq.evict(3, 1, false), Some(2));
+
+    // A fragment given up past a missing TSN takes that gap with it, so the
+    // message is whole once the TSN in between ends it.
+    rq.push(chunk(5, 2, false, true, false))?;
+    assert!(!rq.push(chunk(7, 2, false, false, true))?);
+    assert_eq!(rq.evict(7, 2, false), Some(2));
+    assert!(rq.push(chunk(6, 2, false, false, true))?);
+    assert_eq!(rq.evict(6, 2, false), Some(2));
+    assert_eq!(rq.evict(5, 2, false), Some(2));
+    assert_eq!((rq.n_chunks, rq.get_num_bytes()), (0, 0));
+
+    // Unordered fragments of a message that is not complete. The run gets
+    // shorter, and the message completes when the fragment comes back.
+    rq.push(chunk(10, 0, true, true, false))?;
+    rq.push(chunk(11, 0, true, false, false))?;
+    assert_eq!(rq.evict(10, 0, true), None);
+    assert_eq!(rq.evict(11, 0, true), Some(2));
+    assert_eq!(rq.unordered_chunks[0].n_bytes, 2);
+    assert_eq!((rq.n_chunks, rq.get_num_bytes()), (1, 2));
+    assert!(rq.push(chunk(11, 0, true, false, true))?);
+    assert_eq!(rq.read().map(|message| message.len()), Some(4));
+
+    // The only fragment of a run takes the run with it.
+    rq.push(chunk(20, 0, true, true, false))?;
+    assert_eq!(rq.evict(20, 0, true), Some(2));
+    assert!(rq.unordered_chunks.is_empty());
+    assert_eq!((rq.n_chunks, rq.get_num_bytes()), (0, 0));
+
+    // A complete unordered message is ready to read, so it stays.
+    rq.push(chunk(30, 0, true, true, true))?;
+    assert_eq!(rq.evict(30, 0, true), None);
+    assert!(rq.read().is_some());
+
+    // Sets half the SSN space apart are not in SSN order. Both are found.
+    let mut rq = ReassemblyQueue::new(0, 65536);
+    rq.push(chunk(1, 0, false, true, false))?;
+    rq.push(chunk(3, 32768, false, true, false))?;
+    assert_eq!(rq.evict(1, 0, false), Some(2));
+    assert_eq!(rq.evict(3, 32768, false), Some(2));
+    assert!(rq.ordered.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_payload_queue_forgets_tsns() {
+    let mut received = PayloadQueue::new();
+    for tsn in 2..=5 {
+        assert!(received.push(make_payload(tsn, 1), 1));
+    }
+    received.forget(&[3, 5]);
+    assert_eq!(received.sorted, [2, 4]);
+    assert_eq!(received.get_num_bytes(), 2);
+    assert_eq!(received.get_last_tsn_received(), Some(&4));
+
+    // A forgotten TSN is no longer acknowledged and can be received again.
+    let blocks = received.get_gap_ack_blocks(1);
+    assert_eq!(
+        blocks.iter().map(|b| (b.start, b.end)).collect::<Vec<_>>(),
+        [(1, 1), (3, 3)]
+    );
+    assert!(received.can_push(&make_payload(3, 1), 1));
+    assert!(received.push(make_payload(3, 1), 1));
+    assert!(received.pop_duplicates().is_empty());
+}

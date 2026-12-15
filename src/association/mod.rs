@@ -2477,17 +2477,16 @@ impl Association {
 
     /// Whether there is room to store this DATA chunk.
     ///
-    /// A full buffer drops every chunk. RFC 9260 section 6.2 would still
-    /// accept one with a TSN below the highest received, but the peer picks
-    /// that highest TSN, so the exception would let everything in.
+    /// A full buffer drops the chunk. The one exception is the next chunk in
+    /// order when nothing held can be read, see `make_room_for`.
     ///
     /// A peer that respects the window keeps room for its missing chunks, so
-    /// its retransmissions always fit.
+    /// its retransmissions normally fit without that exception.
     ///
     /// A chunk more than 65,535 TSNs past the cumulative TSN is dropped too.
     /// A SACK cannot acknowledge it (16-bit offsets, RFC 9260 section 3.3.4),
     /// and this limits how many TSNs are remembered above a gap.
-    fn admit_data(&self, d: &ChunkPayloadData) -> bool {
+    fn admit_data(&mut self, d: &ChunkPayloadData) -> bool {
         let ahead = d.tsn.wrapping_sub(self.peer_last_tsn);
         if ahead > u32::from(u16::MAX) {
             debug!(
@@ -2496,7 +2495,7 @@ impl Association {
             );
             return false;
         }
-        if self.get_my_receiver_window_credit() > 0 {
+        if self.get_my_receiver_window_credit() > 0 || self.make_room_for(d) {
             return true;
         }
         debug!(
@@ -2504,6 +2503,66 @@ impl Association {
             self.side, d.tsn, d.stream_sequence_number
         );
         false
+    }
+
+    /// Makes room in a full buffer for the next chunk in order, when nothing
+    /// held can be read.
+    ///
+    /// Unread DATA above the chunk is given up, highest TSN first, until at
+    /// least the chunk's size is free. The given-up TSNs are forgotten, so
+    /// the next SACK no longer lists them and the peer sends them again. This
+    /// is the eviction RFC 9260 section 6.2 recommends, kept to the one chunk
+    /// that moves the cumulative TSN.
+    ///
+    /// The chunk takes no more room than it frees, so the buffer does not
+    /// grow.
+    fn make_room_for(&mut self, d: &ChunkPayloadData) -> bool {
+        if d.tsn != self.peer_last_tsn.wrapping_add(1) || !self.receive_buffer_stuck() {
+            return false;
+        }
+        let needed = d.user_data.len();
+        let mut freed = 0;
+        let mut given_up = vec![];
+        // Every remembered TSN is above the cumulative TSN, so above `d`.
+        for &tsn in self.payload_queue.sorted.iter().rev() {
+            if !given_up.is_empty() && freed >= needed {
+                break;
+            }
+            let Some(record) = self.payload_queue.get(tsn) else {
+                continue;
+            };
+            let bytes = match self.deferred_reset_data.remove(&tsn) {
+                Some(held) => Some(held.user_data.len()),
+                // `None` when the application has already read the chunk.
+                None => self
+                    .streams
+                    .get_mut(&record.stream_identifier)
+                    .and_then(|s| {
+                        s.reassembly_queue.evict(
+                            tsn,
+                            record.stream_sequence_number,
+                            record.unordered,
+                        )
+                    }),
+            };
+            if let Some(bytes) = bytes {
+                freed += bytes;
+                given_up.push(tsn);
+            }
+        }
+        if given_up.is_empty() {
+            return false;
+        }
+        debug!(
+            "[{}] receive buffer full. gave up {} DATA above tsn={} to make room for it",
+            self.side,
+            given_up.len(),
+            d.tsn
+        );
+        self.payload_queue.forget(&given_up);
+        // The peer has to learn at once that these TSNs are no longer held.
+        self.ack_state = AckState::Immediate;
+        freed >= needed
     }
 
     /// A copy without the user data. The payload queue only needs the TSN,
@@ -2558,9 +2617,10 @@ impl Association {
             }
         }
 
-        // A stuck buffer would refuse this chunk every time it is sent
-        // again, so give up on the association.
-        if dropped && self.receive_buffer_stuck() {
+        // In a stuck buffer only the next chunk in order can change anything.
+        // If room cannot be made even for that one, give up on the
+        // association.
+        if dropped && d.tsn == self.peer_last_tsn.wrapping_add(1) && self.receive_buffer_stuck() {
             return Err(Error::ErrReceiveBufferExhausted);
         }
 

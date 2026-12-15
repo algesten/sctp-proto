@@ -94,6 +94,18 @@ impl PayloadQueue {
         });
     }
 
+    /// Forgets received TSNs. They leave the gap ack blocks and can be
+    /// received again.
+    pub(crate) fn forget(&mut self, tsns: &[u32]) {
+        for tsn in tsns {
+            if let Some(c) = self.chunk_map.remove(tsn) {
+                self.n_bytes = self.n_bytes.saturating_sub(c.user_data.len());
+            }
+        }
+        let chunk_map = &self.chunk_map;
+        self.sorted.retain(|tsn| chunk_map.contains_key(tsn));
+    }
+
     /// get returns reference to chunkPayloadData with the given TSN value.
     pub(crate) fn get(&self, tsn: u32) -> Option<&ChunkPayloadData> {
         self.chunk_map.get(&tsn)

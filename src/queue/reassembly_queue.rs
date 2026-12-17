@@ -439,11 +439,12 @@ impl ReassemblyQueue {
 
     /// Apply an ordered Forward-TSN retained across a stream reset without
     /// crossing into messages whose TSNs are newer than its cumulative point.
+    /// Returns the TSNs of the chunks it removed.
     pub(crate) fn forward_tsn_for_ordered_bounded(
         &mut self,
         last_ssn: u16,
         new_cumulative_tsn: u32,
-    ) {
+    ) -> Vec<u32> {
         let first_unaffected_ssn = self
             .ordered
             .iter()
@@ -472,11 +473,13 @@ impl ReassemblyQueue {
                 && !chunks.is_complete()
                 && chunks.is_missing_tsn_at_or_before(new_cumulative_tsn)
         };
+        let mut removed_tsns = vec![];
         let num_bytes = self
             .ordered
             .iter()
             .filter(is_abandoned_partial)
             .flat_map(|chunks| chunks.chunks.iter())
+            .inspect(|chunk| removed_tsns.push(chunk.tsn))
             .map(|chunk| chunk.user_data.len())
             .sum();
         self.subtract_num_bytes(num_bytes);
@@ -497,6 +500,7 @@ impl ReassemblyQueue {
         if sna16lt(self.next_ssn, next_ssn) {
             self.next_ssn = next_ssn;
         }
+        removed_tsns
     }
 
     /// The highest prefix of an ambiguous deferred ordered skip that has
@@ -570,8 +574,9 @@ impl ReassemblyQueue {
     /// equal to or older than `new_cumulative_tsn`.
     /// We know all sets in the r.unordered are complete ones.
     /// Just remove chunks that are equal to or older than new_cumulative_tsn
-    /// from the unordered_chunks
-    pub(crate) fn forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
+    /// from the unordered_chunks. Returns the TSNs of the chunks it removed.
+    pub(crate) fn forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) -> Vec<u32> {
+        let mut removed_tsns = vec![];
         // The runs are in TSN order, so these chunks are at the front.
         while let Some(run) = self.unordered_chunks.front_mut() {
             let n_chunks = run
@@ -580,6 +585,7 @@ impl ReassemblyQueue {
             let n_bytes = run
                 .chunks
                 .drain(..n_chunks)
+                .inspect(|c| removed_tsns.push(c.tsn))
                 .map(|c| c.user_data.len())
                 .sum();
             run.n_bytes -= n_bytes;
@@ -591,6 +597,7 @@ impl ReassemblyQueue {
             }
             self.unordered_chunks.pop_front();
         }
+        removed_tsns
     }
 
     fn add_num_bytes(&mut self, n_bytes: usize) {

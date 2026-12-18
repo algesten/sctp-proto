@@ -5997,6 +5997,39 @@ fn test_receive_capacity_next_tsn_evicts_the_highest_tsn_held() -> Result<()> {
 }
 
 #[test]
+fn test_receive_capacity_sender_retransmits_evicted_gap_ack() -> Result<()> {
+    let now = Instant::now();
+    let mut sender = association_with_inflight_data(0, now);
+    let mut receiver = receive_capacity_gap_association();
+    receiver.max_receive_buffer_size = 14; // Two seven-byte messages.
+    let first = sender.outbound_queue.get(1).expect("TSN 1").clone();
+    for tsn in [2, 3] {
+        let data = sender.outbound_queue.get(tsn).expect("in flight").clone();
+        receive_capacity_datagram(&mut receiver, data)?;
+    }
+    let sack = receiver.create_selective_ack_chunk();
+    assert_eq!(sack.gap_ack_blocks[0].end, 3);
+    sender.handle_sack(&sack, now)?;
+
+    // Filling the gap evicts TSN 3, which the first SACK had reported.
+    receive_capacity_datagram(&mut receiver, first)?;
+    let sack = receiver.create_selective_ack_chunk();
+    assert_eq!(sack.cumulative_tsn_ack, 2);
+    assert!(sack.gap_ack_blocks.is_empty());
+    sender.handle_sack(&sack, now)?;
+
+    // Reopen the receive window and let the retransmission timer fire.
+    assert!(receiver.stream(1)?.read()?.is_some());
+    sender.handle_sack(&receiver.create_selective_ack_chunk(), now)?;
+    let deadline = sender.timers.get(Timer::T3RTX).expect("TSN 3 pending");
+    sender.handle_timeout(deadline);
+    let packets = sender.get_data_packets_to_retransmit(deadline);
+    assert_eq!(packets.len(), 1);
+    assert_retransmitted_packet(&packets[0], &[3]);
+    Ok(())
+}
+
+#[test]
 fn test_receive_capacity_eviction_frees_at_least_what_it_admits() -> Result<()> {
     let mut a = receive_capacity_gap_association();
     // TSN 1 is lost. The buffer fills with 31 large messages, then four small

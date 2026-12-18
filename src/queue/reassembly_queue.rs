@@ -483,13 +483,7 @@ impl ReassemblyQueue {
             .map(|chunk| chunk.user_data.len())
             .sum();
         self.subtract_num_bytes(num_bytes);
-        let num_chunks = self
-            .ordered
-            .iter()
-            .filter(is_abandoned_partial)
-            .map(|chunks| chunks.chunks.len())
-            .sum();
-        self.subtract_num_chunks(num_chunks);
+        self.subtract_num_chunks(removed_tsns.len());
         self.ordered.retain(|chunks| {
             !sna16lte(chunks.ssn, last_ssn)
                 || chunks.is_complete()

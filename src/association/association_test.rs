@@ -7948,14 +7948,13 @@ impl Association {
     /// `handle_data`. If `d` is about to be held, the replay says first
     /// whether it may be, and `handle_data` must refuse it or not accordingly.
     fn handle_data_like_replay(&mut self, d: &ChunkPayloadData, seen: &mut Replayed) {
-        let window_is_open = self.get_my_receiver_window_credit() > 0
-            || self
-                .payload_queue
-                .get_last_tsn_received()
-                .is_some_and(|last_tsn| sna32lt(d.tsn, *last_tsn));
-        let held = self.payload_queue.can_push(d, self.peer_last_tsn)
-            && self.data_is_above_pending_reset(d)
-            && window_is_open;
+        // These walks keep enough receive credit to avoid eviction. Only
+        // DATA within the range of a SACK gap offset reaches validation.
+        assert!(self.get_my_receiver_window_credit() > 0);
+        let in_range = d.tsn.wrapping_sub(self.peer_last_tsn) <= u32::from(u16::MAX);
+        let held = in_range
+            && self.payload_queue.can_push(d, self.peer_last_tsn)
+            && self.data_is_above_pending_reset(d);
         if !held {
             let _ = self.handle_data(d);
         } else if !self.deferred_reset_tsns_are_comparable(d.stream_identifier, Some(d.tsn)) {
@@ -8693,6 +8692,32 @@ fn held_bytes(a: &Association) -> usize {
     a.deferred_reset_data
         .assert_consistent(a.max_receive_message_size);
     a.deferred_reset_data.n_bytes
+}
+
+#[test]
+fn deferred_queue_tracks_eviction_and_retransmission() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    a.max_receive_buffer_size = 2 * GAP_CHUNK as u32;
+    request_stream_reset(&mut a, 7, &[1], 10);
+    for tsn in [11, 12] {
+        receive_capacity_datagram(&mut a, receive_capacity_fragment(tsn, tsn == 11, false))?;
+    }
+    assert_eq!(held_bytes(&a), 2 * GAP_CHUNK);
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+
+    // Filling the first gap evicts TSN 12 while the reset remains pending.
+    let mut first = receive_capacity_fragment(1, true, true);
+    first.stream_identifier = 2;
+    receive_capacity_datagram(&mut a, first)?;
+    assert!(!a.deferred_reset_data.contains_key(&12));
+    assert_eq!(held_bytes(&a), GAP_CHUNK);
+    assert!(a.stream(2)?.read()?.is_some());
+    assert_eq!(a.get_my_receiver_window_credit(), GAP_CHUNK as u32);
+
+    receive_capacity_datagram(&mut a, receive_capacity_fragment(12, false, false))?;
+    assert_eq!(held_bytes(&a), 2 * GAP_CHUNK);
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+    Ok(())
 }
 
 #[test]

@@ -133,6 +133,15 @@ impl Chunks {
         self.is_complete()
     }
 
+    pub(crate) fn is_complete(&self) -> bool {
+        // A complete set begins with a B fragment, ends with an E fragment
+        // and each chunk in between carries the TSN after the one before it
+        // (RFC 9260 section 3.3.1).
+        self.n_gaps == 0
+            && self.chunks.first().is_some_and(|c| c.beginning_fragment)
+            && self.chunks.last().is_some_and(|c| c.ending_fragment)
+    }
+
     /// Takes the chunk with the highest TSN out again, if that TSN is `tsn`.
     fn take_last(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
         if self.chunks.last()?.tsn != tsn {
@@ -144,15 +153,6 @@ impl Chunks {
         }
         self.n_bytes -= chunk.user_data.len();
         Some(chunk)
-    }
-
-    pub(crate) fn is_complete(&self) -> bool {
-        // A complete set begins with a B fragment, ends with an E fragment
-        // and each chunk in between carries the TSN after the one before it
-        // (RFC 9260 section 3.3.1).
-        self.n_gaps == 0
-            && self.chunks.first().is_some_and(|c| c.beginning_fragment)
-            && self.chunks.last().is_some_and(|c| c.ending_fragment)
     }
 
     fn is_missing_tsn_at_or_before(&self, cumulative_tsn: u32) -> bool {

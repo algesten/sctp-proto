@@ -3692,6 +3692,45 @@ fn test_gap_sack_wraps_tsn() -> Result<()> {
 }
 
 #[test]
+fn withdrawn_gap_ack_restores_flight_bytes_without_releasing_credit_twice() -> Result<()> {
+    use crate::chunk::chunk_selective_ack::GapAckBlock;
+
+    let now = Instant::now();
+    for base in [0, u32::MAX - 1] {
+        let mut a = association_with_inflight_data(base, now);
+        a.create_stream(1, false, PayloadProtocolIdentifier::Binary)
+            .expect("create stream");
+        let stream = a.streams.get_mut(&1).expect("stream");
+        stream.first_message_id = 0;
+        stream.buffered_amount = 21;
+        let mut sack = ChunkSelectiveAck {
+            cumulative_tsn_ack: base,
+            gap_ack_blocks: vec![GapAckBlock { start: 2, end: 2 }],
+            advertised_receiver_window_credit: 100,
+            ..Default::default()
+        };
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.outbound_queue.inflight_bytes(), 14);
+        assert_eq!(a.stream(1)?.buffered_amount()?, 14);
+
+        sack.gap_ack_blocks.clear();
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.outbound_queue.inflight_bytes(), 21);
+        assert_eq!(a.rwnd, 79);
+        sack.gap_ack_blocks.push(GapAckBlock { start: 2, end: 2 });
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.stream(1)?.buffered_amount()?, 14);
+
+        sack.gap_ack_blocks.clear();
+        sack.cumulative_tsn_ack = base.wrapping_add(2);
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.outbound_queue.inflight_bytes(), 7);
+        assert_eq!(a.stream(1)?.buffered_amount()?, 7);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_fast_recovery_wraps_tsn() -> Result<()> {
     let now = Instant::now();
     for cumulative_tsn in [10, u32::MAX - 1, u32::MAX] {
@@ -5421,93 +5460,8 @@ const GAP_CHUNK: usize = 1024;
 /// The window plus the one chunk that crosses it.
 const GAP_BOUND: usize = GAP_WINDOW as usize + GAP_CHUNK;
 
-/// Unread bytes the association holds.
-fn receive_capacity_bytes_held(a: &Association) -> usize {
-    a.streams
-        .values()
-        .map(StreamState::get_num_bytes_in_reassembly_queue)
-        .sum::<usize>()
-        + a.deferred_reset_data
-            .values()
-            .map(|chunk| chunk.user_data.len())
-            .sum::<usize>()
-}
-
-fn receive_capacity_gap_association() -> Association {
-    let mut a =
-        create_association(TransportConfig::default().with_max_receive_buffer_size(GAP_WINDOW));
-    a.set_state(AssociationState::Established);
-    a.peer_last_tsn = 0;
-    a
-}
-
-/// The first fragment of a message that never completes.
-fn receive_capacity_partial(tsn: u32, ssn: u16, unordered: bool) -> ChunkPayloadData {
-    ChunkPayloadData {
-        stream_sequence_number: ssn,
-        unordered,
-        ..receive_capacity_fragment(tsn, true, false)
-    }
-}
-
 /// The farthest TSN the receiver accepts.
 const GAP_FAR_TSN: u32 = u16::MAX as u32;
-
-/// One chunk with a TSN far ahead. Every later chunk then fills a gap.
-fn receive_capacity_open_far_gap(a: &mut Association) -> Result<()> {
-    receive_capacity_datagram(
-        a,
-        ChunkPayloadData {
-            tsn: GAP_FAR_TSN,
-            stream_identifier: 0,
-            beginning_fragment: true,
-            user_data: Bytes::from_static(b"x"),
-            ..Default::default()
-        },
-    )
-}
-
-/// (cumulative TSN ack, a_rwnd, gap ack blocks as start and end offsets)
-type SackSummary = (u32, u32, Vec<(u16, u16)>);
-
-/// The SACK the association would send now.
-fn receive_capacity_sack(a: &mut Association) -> Result<SackSummary> {
-    a.ack_state = AckState::Immediate;
-    let packets = a.gather_outbound_sack_packets(vec![]);
-    let packet = crate::packet::PartialDecode::unmarshal(&packets[0])?.finish()?;
-    let sack = packet.chunks[0]
-        .as_any()
-        .downcast_ref::<ChunkSelectiveAck>()
-        .unwrap();
-    Ok((
-        sack.cumulative_tsn_ack,
-        sack.advertised_receiver_window_credit,
-        sack.gap_ack_blocks
-            .iter()
-            .map(|block| (block.start, block.end))
-            .collect(),
-    ))
-}
-
-/// The association ended with an Out of Resource ABORT.
-fn assert_receive_capacity_gave_up(a: &mut Association) -> Result<()> {
-    assert!(a.is_closed());
-    assert!(core::iter::from_fn(|| a.poll()).any(|event| matches!(
-        event,
-        Event::AssociationLost {
-            reason: AssociationError::ReceiveBufferExhausted
-        }
-    )));
-    let packets = a.gather_outbound(Instant::now()).0;
-    assert_eq!(packets.len(), 1);
-    let packet = crate::packet::PartialDecode::unmarshal(&packets[0])?.finish()?;
-    let abort = packet.chunks[0]
-        .as_any()
-        .downcast_ref::<ChunkAbort>()
-        .expect("RFC 9260 section 3.3.10.4: Out of Resource travels in an ABORT");
-    assert_eq!(abort.error_causes[0].code, crate::chunk::OUT_OF_RESOURCE);
-    Ok(())
-}
 
 #[test]
 fn test_receive_capacity_open_gap_does_not_lift_receive_window() -> Result<()> {
@@ -5547,6 +5501,69 @@ fn test_receive_capacity_open_gap_does_not_lift_receive_window() -> Result<()> {
         receive_capacity_datagram(&mut a, first)?;
         assert_receive_capacity_gave_up(&mut a)?;
     }
+    Ok(())
+}
+
+fn receive_capacity_gap_association() -> Association {
+    let mut a =
+        create_association(TransportConfig::default().with_max_receive_buffer_size(GAP_WINDOW));
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 0;
+    a
+}
+
+/// One chunk with a TSN far ahead. Every later chunk then fills a gap.
+fn receive_capacity_open_far_gap(a: &mut Association) -> Result<()> {
+    receive_capacity_datagram(
+        a,
+        ChunkPayloadData {
+            tsn: GAP_FAR_TSN,
+            stream_identifier: 0,
+            beginning_fragment: true,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        },
+    )
+}
+
+/// The first fragment of a message that never completes.
+fn receive_capacity_partial(tsn: u32, ssn: u16, unordered: bool) -> ChunkPayloadData {
+    ChunkPayloadData {
+        stream_sequence_number: ssn,
+        unordered,
+        ..receive_capacity_fragment(tsn, true, false)
+    }
+}
+
+/// Unread bytes the association holds.
+fn receive_capacity_bytes_held(a: &Association) -> usize {
+    a.streams
+        .values()
+        .map(StreamState::get_num_bytes_in_reassembly_queue)
+        .sum::<usize>()
+        + a.deferred_reset_data
+            .values()
+            .map(|chunk| chunk.user_data.len())
+            .sum::<usize>()
+}
+
+/// The association ended with an Out of Resource ABORT.
+fn assert_receive_capacity_gave_up(a: &mut Association) -> Result<()> {
+    assert!(a.is_closed());
+    assert!(core::iter::from_fn(|| a.poll()).any(|event| matches!(
+        event,
+        Event::AssociationLost {
+            reason: AssociationError::ReceiveBufferExhausted
+        }
+    )));
+    let packets = a.gather_outbound(Instant::now()).0;
+    assert_eq!(packets.len(), 1);
+    let packet = crate::packet::PartialDecode::unmarshal(&packets[0])?.finish()?;
+    let abort = packet.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkAbort>()
+        .expect("RFC 9260 section 3.3.10.4: Out of Resource travels in an ABORT");
+    assert_eq!(abort.error_causes[0].code, crate::chunk::OUT_OF_RESOURCE);
     Ok(())
 }
 
@@ -5628,6 +5645,28 @@ fn test_receive_capacity_zero_window_gap_fill_waits_for_a_read() -> Result<()> {
     receive_capacity_datagram(&mut a, receive_capacity_partial(34, 34, false))?;
     assert_eq!(a.peer_last_tsn, 33);
     assert_receive_capacity_gave_up(&mut a)
+}
+
+/// (cumulative TSN ack, a_rwnd, gap ack blocks as start and end offsets)
+type SackSummary = (u32, u32, Vec<(u16, u16)>);
+
+/// The SACK the association would send now.
+fn receive_capacity_sack(a: &mut Association) -> Result<SackSummary> {
+    a.ack_state = AckState::Immediate;
+    let packets = a.gather_outbound_sack_packets(vec![]);
+    let packet = crate::packet::PartialDecode::unmarshal(&packets[0])?.finish()?;
+    let sack = packet.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkSelectiveAck>()
+        .unwrap();
+    Ok((
+        sack.cumulative_tsn_ack,
+        sack.advertised_receiver_window_credit,
+        sack.gap_ack_blocks
+            .iter()
+            .map(|block| (block.start, block.end))
+            .collect(),
+    ))
 }
 
 #[test]
@@ -5942,15 +5981,6 @@ fn test_receive_capacity_chunk_count_closes_the_window() -> Result<()> {
     Ok(())
 }
 
-/// A complete ordered message on stream 1. TSN n carries SSN n - 1.
-fn receive_capacity_ordered(tsn: u32, size: usize) -> ChunkPayloadData {
-    ChunkPayloadData {
-        stream_sequence_number: (tsn - 1) as u16,
-        user_data: Bytes::from(vec![0; size]),
-        ..receive_capacity_fragment(tsn, true, true)
-    }
-}
-
 #[test]
 fn test_receive_capacity_next_tsn_evicts_the_highest_tsn_held() -> Result<()> {
     let mut a = receive_capacity_gap_association();
@@ -5994,6 +6024,15 @@ fn test_receive_capacity_next_tsn_evicts_the_highest_tsn_held() -> Result<()> {
     assert_eq!(a.peer_last_tsn, 33);
     assert!(a.stream(1)?.read()?.is_some());
     Ok(())
+}
+
+/// A complete ordered message on stream 1. TSN n carries SSN n - 1.
+fn receive_capacity_ordered(tsn: u32, size: usize) -> ChunkPayloadData {
+    ChunkPayloadData {
+        stream_sequence_number: (tsn - 1) as u16,
+        user_data: Bytes::from(vec![0; size]),
+        ..receive_capacity_fragment(tsn, true, true)
+    }
 }
 
 #[test]
@@ -6160,6 +6199,17 @@ fn test_receive_capacity_next_tsn_evicts_at_the_chunk_cap() -> Result<()> {
     assert_eq!(receive_capacity_sack(&mut a)?, (cap, 0, vec![]));
     assert!(a.stream(1000)?.read()?.is_some());
     Ok(())
+}
+
+/// The DATA chunks in the reassembly queues of all streams, one by one.
+fn chunks_in_reassembly_queues(a: &Association) -> usize {
+    let held = |s: &StreamState| {
+        let queue = &s.reassembly_queue;
+        let sets = queue.ordered.iter().chain(&queue.unordered);
+        let sets = sets.chain(&queue.unordered_chunks);
+        sets.map(|set| set.chunks.len()).sum::<usize>()
+    };
+    a.streams.values().map(held).sum()
 }
 
 #[test]
@@ -7248,17 +7298,6 @@ fn one_byte_stream_message(tsn: u32, stream_identifier: StreamId, ssn: u16) -> C
 /// What the reassembly queues of all streams hold, counted stream by stream.
 fn bytes_in_reassembly_queues(a: &Association) -> usize {
     let held = |s: &StreamState| s.get_num_bytes_in_reassembly_queue();
-    a.streams.values().map(held).sum()
-}
-
-/// The DATA chunks in the reassembly queues of all streams, one by one.
-fn chunks_in_reassembly_queues(a: &Association) -> usize {
-    let held = |s: &StreamState| {
-        let queue = &s.reassembly_queue;
-        let sets = queue.ordered.iter().chain(&queue.unordered);
-        let sets = sets.chain(&queue.unordered_chunks);
-        sets.map(|set| set.chunks.len()).sum::<usize>()
-    };
     a.streams.values().map(held).sum()
 }
 

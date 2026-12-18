@@ -2475,6 +2475,152 @@ impl Association {
         Ok(())
     }
 
+    fn handle_data(&mut self, d: &ChunkPayloadData) -> Result<Vec<Packet>> {
+        trace!(
+            "[{}] DATA: tsn={} immediateSack={} len={}",
+            self.side,
+            d.tsn,
+            d.immediate_sack,
+            d.user_data.len()
+        );
+        self.stats.inc_datas();
+
+        if d.user_data.is_empty() {
+            return self.handle_data_without_user_data(d.tsn);
+        }
+        if d.stream_identifier >= self.my_max_num_inbound_streams {
+            return self.handle_data_on_invalid_stream(d);
+        }
+
+        let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
+        let mut stream_handle_data = false;
+        let mut defer_stream_data = false;
+        let mut dropped = false;
+        if can_push && self.data_is_above_pending_reset(d) {
+            if self.admit_data(d) {
+                defer_stream_data = true;
+            } else {
+                dropped = true;
+            }
+        } else if can_push {
+            if self.get_or_create_stream(d.stream_identifier).is_some() {
+                if self.admit_data(d) {
+                    // Pass the new chunk to stream level as soon as it arrives
+                    stream_handle_data = true;
+                } else {
+                    dropped = true;
+                }
+            } else {
+                // silently discard the data. (sender will retry on T3-rtx timeout)
+                // see pion/sctp#30
+                debug!("[{}] discard {}", self.side, d.stream_sequence_number);
+                return Ok(vec![]);
+            }
+        }
+
+        // In a stuck buffer only the next chunk in order can change anything.
+        // If room cannot be made even for that one, give up on the
+        // association.
+        if dropped && d.tsn == self.peer_last_tsn.wrapping_add(1) && self.receive_buffer_stuck() {
+            return Err(Error::ErrReceiveBufferExhausted);
+        }
+
+        // RFC 9260 section 6.2: a dropped chunk MUST get a SACK right away,
+        // and MUST NOT be listed in it.
+        let immediate_sack = d.immediate_sack || dropped;
+
+        if defer_stream_data {
+            self.validate_deferred_reset_data(d)?;
+            let record = Self::received_tsn_record(d);
+            if self.payload_queue.push(record, self.peer_last_tsn) {
+                self.deferred_reset_data.insert(d.tsn, d.clone());
+            }
+        } else if stream_handle_data {
+            if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
+                let queued = s.handle_data(d)?;
+                // Only commit to payload_queue after reassembly accepts the chunk
+                self.payload_queue
+                    .push(Self::received_tsn_record(d), self.peer_last_tsn);
+                self.events.push_back(Event::DatagramReceived);
+                if queued && s.reassembly_queue.is_readable() {
+                    self.readable_stream = Some(d.stream_identifier);
+                    self.events.push_back(Event::Stream(StreamEvent::Readable {
+                        id: d.stream_identifier,
+                    }))
+                }
+            }
+            // A deferred skip may describe this successor generation. Queue
+            // DATA first so a complete message reusing the skipped SSN remains
+            // readable, while a genuinely abandoned SSN can still be advanced.
+            self.apply_deferred_forward_tsns(d.stream_identifier);
+        }
+
+        self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
+    }
+
+    /// RFC 9260 section 3.3.1 forbids a DATA chunk with no user data, so it is
+    /// never stored. In the states that receive DATA, section 6.2 answers it
+    /// with an ABORT. In any other state, section 6 discards it.
+    fn handle_data_without_user_data(&mut self, tsn: u32) -> Result<Vec<Packet>> {
+        match self.state() {
+            AssociationState::Established
+            | AssociationState::ShutdownPending
+            | AssociationState::ShutdownSent => Err(Error::ErrChunkPayloadNoUserData(tsn)),
+            state => {
+                debug!(
+                    "[{}] discard DATA without user data tsn={} in state '{}'",
+                    self.side, tsn, state
+                );
+                Ok(vec![])
+            }
+        }
+    }
+
+    /// DATA on a stream id outside the negotiated range (RFC 9260 section
+    /// 6.5). No stream is created and the data is dropped. A chunk with the
+    /// next TSN in order is acknowledged and answered with an ERROR chunk
+    /// that names the stream id.
+    fn handle_data_on_invalid_stream(&mut self, d: &ChunkPayloadData) -> Result<Vec<Packet>> {
+        debug!(
+            "[{}] DATA tsn={} on invalid stream {}",
+            self.side, d.tsn, d.stream_identifier
+        );
+
+        // The SACK covers this TSN when it is the next one in order. A TSN
+        // past a gap would have to be kept until the gap closes, and nothing
+        // limits how many of those the peer sends. The peer sends it again.
+        let in_order = d.tsn == self.peer_last_tsn.wrapping_add(1);
+        if in_order {
+            let received = ChunkPayloadData {
+                tsn: d.tsn,
+                ..Default::default()
+            };
+            self.payload_queue.push(received, self.peer_last_tsn);
+        }
+        let mut reply = self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack)?;
+
+        // A received packet is answered with one ERROR chunk, for the first
+        // such DATA chunk in it that was acknowledged. Each ERROR chunk
+        // leaves in a packet of its own, a packet can bundle many DATA
+        // chunks, and a TSN that was acknowledged before can arrive again.
+        if !in_order || core::mem::replace(&mut self.invalid_stream_reported, true) {
+            return Ok(reply);
+        }
+
+        let mut stream_identifier = BytesMut::with_capacity(4);
+        stream_identifier.put_u16(d.stream_identifier);
+        stream_identifier.put_u16(0); // reserved
+        let error = ChunkError {
+            error_causes: vec![crate::chunk::ErrorCause {
+                code: crate::chunk::INVALID_STREAM_IDENTIFIER,
+                raw: stream_identifier.freeze(),
+            }],
+        };
+        reply.push(self.create_packet(vec![Box::new(error)]));
+
+        Ok(reply)
+    }
+
     /// Whether there is room to store this DATA chunk.
     ///
     /// A full buffer drops the chunk. The one exception is the next chunk in
@@ -2574,154 +2720,6 @@ impl Association {
         }
     }
 
-    fn handle_data(&mut self, d: &ChunkPayloadData) -> Result<Vec<Packet>> {
-        trace!(
-            "[{}] DATA: tsn={} immediateSack={} len={}",
-            self.side,
-            d.tsn,
-            d.immediate_sack,
-            d.user_data.len()
-        );
-        self.stats.inc_datas();
-
-        if d.user_data.is_empty() {
-            return self.handle_data_without_user_data(d.tsn);
-        }
-        if d.stream_identifier >= self.my_max_num_inbound_streams {
-            return self.handle_data_on_invalid_stream(d);
-        }
-
-        let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
-        let mut stream_handle_data = false;
-        let mut defer_stream_data = false;
-        let mut dropped = false;
-        if can_push && self.data_is_above_pending_reset(d) {
-            if self.admit_data(d) {
-                defer_stream_data = true;
-            } else {
-                dropped = true;
-            }
-        } else if can_push {
-            if self.get_or_create_stream(d.stream_identifier).is_some() {
-                if self.admit_data(d) {
-                    // Pass the new chunk to stream level as soon as it arrives
-                    stream_handle_data = true;
-                } else {
-                    dropped = true;
-                }
-            } else {
-                // silently discard the data. (sender will retry on T3-rtx timeout)
-                // see pion/sctp#30
-                debug!("[{}] discard {}", self.side, d.stream_sequence_number);
-                return Ok(vec![]);
-            }
-        }
-
-        // In a stuck buffer only the next chunk in order can change anything.
-        // If room cannot be made even for that one, give up on the
-        // association.
-        if dropped && d.tsn == self.peer_last_tsn.wrapping_add(1) && self.receive_buffer_stuck() {
-            return Err(Error::ErrReceiveBufferExhausted);
-        }
-
-        // RFC 9260 section 6.2: a dropped chunk MUST get a SACK right away,
-        // and MUST NOT be listed in it.
-        let immediate_sack = d.immediate_sack || dropped;
-
-        if defer_stream_data {
-            self.validate_deferred_reset_data(d)?;
-            if self
-                .payload_queue
-                .push(Self::received_tsn_record(d), self.peer_last_tsn)
-            {
-                self.deferred_reset_data.insert(d.tsn, d.clone());
-            }
-        } else if stream_handle_data {
-            if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
-                let queued = s.handle_data(d)?;
-                // Only commit to payload_queue after reassembly accepts the chunk
-                self.payload_queue
-                    .push(Self::received_tsn_record(d), self.peer_last_tsn);
-                self.events.push_back(Event::DatagramReceived);
-                if queued && s.reassembly_queue.is_readable() {
-                    self.readable_stream = Some(d.stream_identifier);
-                    self.events.push_back(Event::Stream(StreamEvent::Readable {
-                        id: d.stream_identifier,
-                    }))
-                }
-            }
-            // A deferred skip may describe this successor generation. Queue
-            // DATA first so a complete message reusing the skipped SSN remains
-            // readable, while a genuinely abandoned SSN can still be advanced.
-            self.apply_deferred_forward_tsns(d.stream_identifier);
-        }
-
-        self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
-    }
-
-    /// RFC 9260 section 3.3.1 forbids a DATA chunk with no user data, so it is
-    /// never stored. In the states that receive DATA, section 6.2 answers it
-    /// with an ABORT. In any other state, section 6 discards it.
-    fn handle_data_without_user_data(&mut self, tsn: u32) -> Result<Vec<Packet>> {
-        match self.state() {
-            AssociationState::Established
-            | AssociationState::ShutdownPending
-            | AssociationState::ShutdownSent => Err(Error::ErrChunkPayloadNoUserData(tsn)),
-            state => {
-                debug!(
-                    "[{}] discard DATA without user data tsn={} in state '{}'",
-                    self.side, tsn, state
-                );
-                Ok(vec![])
-            }
-        }
-    }
-
-    /// DATA on a stream id outside the negotiated range (RFC 9260 section
-    /// 6.5). No stream is created and the data is dropped. A chunk with the
-    /// next TSN in order is acknowledged and answered with an ERROR chunk
-    /// that names the stream id.
-    fn handle_data_on_invalid_stream(&mut self, d: &ChunkPayloadData) -> Result<Vec<Packet>> {
-        debug!(
-            "[{}] DATA tsn={} on invalid stream {}",
-            self.side, d.tsn, d.stream_identifier
-        );
-
-        // The SACK covers this TSN when it is the next one in order. A TSN
-        // past a gap would have to be kept until the gap closes, and nothing
-        // limits how many of those the peer sends. The peer sends it again.
-        let in_order = d.tsn == self.peer_last_tsn.wrapping_add(1);
-        if in_order {
-            let received = ChunkPayloadData {
-                tsn: d.tsn,
-                ..Default::default()
-            };
-            self.payload_queue.push(received, self.peer_last_tsn);
-        }
-        let mut reply = self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack)?;
-
-        // A received packet is answered with one ERROR chunk, for the first
-        // such DATA chunk in it that was acknowledged. Each ERROR chunk
-        // leaves in a packet of its own, a packet can bundle many DATA
-        // chunks, and a TSN that was acknowledged before can arrive again.
-        if !in_order || core::mem::replace(&mut self.invalid_stream_reported, true) {
-            return Ok(reply);
-        }
-
-        let mut stream_identifier = BytesMut::with_capacity(4);
-        stream_identifier.put_u16(d.stream_identifier);
-        stream_identifier.put_u16(0); // reserved
-        let error = ChunkError {
-            error_causes: vec![crate::chunk::ErrorCause {
-                code: crate::chunk::INVALID_STREAM_IDENTIFIER,
-                raw: stream_identifier.freeze(),
-            }],
-        };
-        reply.push(self.create_packet(vec![Box::new(error)]));
-
-        Ok(reply)
-    }
-
     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
         trace!(
             "[{}] {}, SACK: cumTSN={} a_rwnd={}",
@@ -2785,6 +2783,12 @@ impl Association {
             }
         }
 
+        self.process_fast_retransmission(d.cumulative_tsn_ack, htna, cum_tsn_ack_point_advanced)?;
+
+        // Restore outstanding bytes after measuring newly acknowledged data
+        // and before computing the peer's remaining receive window.
+        self.outbound_queue.restore_missing_gap_acks(d);
+
         // New rwnd value
         // RFC 4960 sec 6.2.1.  Processing a Received SACK
         // D)
@@ -2799,8 +2803,6 @@ impl Association {
         } else {
             self.rwnd = d.advertised_receiver_window_credit - bytes_outstanding;
         }
-
-        self.process_fast_retransmission(d.cumulative_tsn_ack, htna, cum_tsn_ack_point_advanced)?;
 
         if self.use_forward_tsn {
             self.advance_peer_tsn_ack_point();
@@ -3247,7 +3249,7 @@ impl Association {
         while sna32lte(i, d.cumulative_tsn_ack) {
             if let Some(c) = self.outbound_queue.pop(i) {
                 newly_acked_data |= !c.acked && c.nsent > 0;
-                if !c.acked && !c.abandoned {
+                if !c.credit_released && !c.abandoned {
                     let n_bytes_acked = c.user_data.len() as i64;
 
                     // Sum the number of bytes acknowledged per stream

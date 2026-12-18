@@ -4,6 +4,7 @@ use std::time::Instant;
 use super::payload_queue::PayloadQueue;
 use super::pending_queue::PendingQueue;
 use crate::chunk::chunk_payload_data::ChunkPayloadData;
+use crate::chunk::chunk_selective_ack::ChunkSelectiveAck;
 
 #[cfg(test)]
 #[path = "outbound_queue_test.rs"]
@@ -16,6 +17,8 @@ mod tests;
 pub(crate) struct OutboundQueue {
     pending: PendingQueue,
     inflight: PayloadQueue,
+    /// TSNs reported in Gap ACK blocks that are still in flight.
+    gap_acked: Vec<u32>,
     next_message_id: u64,
     next_unstarted_message_id: u64,
     /// Whether a chunk with a deadline ever entered the flight queue. Until one
@@ -113,7 +116,35 @@ impl OutboundQueue {
     }
 
     pub(crate) fn mark_as_acked(&mut self, tsn: u32) -> usize {
+        let newly_acked = self
+            .inflight
+            .get(tsn)
+            .is_some_and(|c| !c.acked && !c.abandoned);
+        if newly_acked {
+            self.gap_acked.push(tsn);
+        }
         self.inflight.mark_as_acked(tsn)
+    }
+
+    /// RFC 9260 section 6.2.1: a receiver can give up previously reported
+    /// chunks. Check only Gap ACKs, without walking the whole send queue.
+    pub(crate) fn restore_missing_gap_acks(&mut self, sack: &ChunkSelectiveAck) {
+        let blocks = &sack.gap_ack_blocks;
+        self.gap_acked.retain(|&tsn| {
+            let Some(chunk) = self.inflight.get(tsn) else {
+                return false;
+            };
+            if chunk.abandoned {
+                return false;
+            }
+            let offset = tsn.wrapping_sub(sack.cumulative_tsn_ack);
+            let at = blocks.partition_point(|g| u32::from(g.end) < offset);
+            if blocks.get(at).is_some_and(|g| u32::from(g.start) <= offset) {
+                return true;
+            }
+            self.inflight.withdraw_gap_ack(tsn);
+            false
+        });
     }
 
     pub(crate) fn is_abandoned(&self, tsn: u32) -> bool {

@@ -64,8 +64,9 @@ impl PayloadQueue {
         if !self.sorted.is_empty() && tsn == self.sorted[0] {
             self.sorted.pop_front();
             if let Some(c) = self.chunk_map.remove(&tsn) {
-                //self.length -= 1;
-                self.n_bytes = self.n_bytes.saturating_sub(c.user_data.len());
+                if !c.acked {
+                    self.n_bytes -= c.user_data.len();
+                }
                 return Some(c);
             }
         }
@@ -94,6 +95,18 @@ impl PayloadQueue {
         });
     }
 
+    /// Forgets received TSNs. They leave the gap ack blocks and can be
+    /// received again.
+    pub(crate) fn forget(&mut self, tsns: &[u32]) {
+        for tsn in tsns {
+            if let Some(c) = self.chunk_map.remove(tsn) {
+                self.n_bytes = self.n_bytes.saturating_sub(c.user_data.len());
+            }
+        }
+        let chunk_map = &self.chunk_map;
+        self.sorted.retain(|tsn| chunk_map.contains_key(tsn));
+    }
+
     /// get returns reference to chunkPayloadData with the given TSN value.
     pub(crate) fn get(&self, tsn: u32) -> Option<&ChunkPayloadData> {
         self.chunk_map.get(&tsn)
@@ -108,13 +121,17 @@ impl PayloadQueue {
         let mut released = 0;
         for chunk in self.chunk_map.values_mut() {
             if chunk.message_id == message_id {
-                released += chunk.user_data.len();
+                if !chunk.acked {
+                    self.n_bytes -= chunk.user_data.len();
+                }
+                if !chunk.credit_released {
+                    released += chunk.user_data.len();
+                }
                 chunk.user_data.clear();
                 chunk.abandoned = true;
                 chunk.retransmit = false;
             }
         }
-        self.n_bytes -= released;
         released
     }
 
@@ -164,16 +181,34 @@ impl PayloadQueue {
     }
 
     pub(crate) fn mark_as_acked(&mut self, tsn: u32) -> usize {
-        if let Some(c) = self.chunk_map.get_mut(&tsn) {
-            c.acked = true;
-            c.retransmit = false;
-            let n = c.user_data.len();
-            self.n_bytes -= n;
-            c.user_data.clear();
-            n
-        } else {
-            0
+        let Some(c) = self.chunk_map.get_mut(&tsn) else {
+            return 0;
+        };
+        if c.acked {
+            return 0;
         }
+        // Keep the payload until cumulative acknowledgement. A Gap ACK
+        // can be withdrawn if the receiver has to make room.
+        c.acked = true;
+        c.retransmit = false;
+        self.n_bytes -= c.user_data.len();
+        if c.credit_released {
+            return 0;
+        }
+        c.credit_released = true;
+        c.user_data.len()
+    }
+
+    pub(crate) fn withdraw_gap_ack(&mut self, tsn: u32) {
+        let Some(c) = self.chunk_map.get_mut(&tsn) else {
+            return;
+        };
+        if !c.acked || c.abandoned {
+            return;
+        }
+        c.acked = false;
+        c.miss_indicator = 1;
+        self.n_bytes += c.user_data.len();
     }
 
     pub(crate) fn get_last_tsn_received(&self) -> Option<&u32> {

@@ -142,6 +142,19 @@ impl Chunks {
             && self.chunks.last().is_some_and(|c| c.ending_fragment)
     }
 
+    /// Takes the chunk with the highest TSN out again, if that TSN is `tsn`.
+    fn take_last(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
+        if self.chunks.last()?.tsn != tsn {
+            return None;
+        }
+        let chunk = self.chunks.pop()?;
+        if let Some(before) = self.chunks.last() {
+            self.n_gaps -= usize::from(before.tsn.wrapping_add(1) != tsn);
+        }
+        self.n_bytes -= chunk.user_data.len();
+        Some(chunk)
+    }
+
     fn is_missing_tsn_at_or_before(&self, cumulative_tsn: u32) -> bool {
         let Some(first) = self.chunks.first() else {
             return false;
@@ -179,6 +192,10 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) n_bytes: usize,
     /// `n_bytes` of this queue and of every queue that shares the counter.
     total_bytes: Option<Arc<AtomicUsize>>,
+    /// Number of chunks held.
+    pub(crate) n_chunks: usize,
+    /// `n_chunks` of this queue and of every queue that shares the counter.
+    total_chunks: Option<Arc<AtomicUsize>>,
     pub(crate) max_message_size: u32,
 }
 
@@ -186,6 +203,9 @@ impl Drop for ReassemblyQueue {
     fn drop(&mut self) {
         if let Some(total) = &self.total_bytes {
             total.fetch_sub(self.n_bytes, Ordering::Relaxed);
+        }
+        if let Some(total) = &self.total_chunks {
+            total.fetch_sub(self.n_chunks, Ordering::Relaxed);
         }
     }
 }
@@ -206,15 +226,23 @@ impl ReassemblyQueue {
             unordered_chunks: VecDeque::new(),
             n_bytes: 0,
             total_bytes: None,
+            n_chunks: 0,
+            total_chunks: None,
             max_message_size,
         }
     }
 
-    /// Counts the bytes of this queue in `total` as well, so that the owner
-    /// of several queues knows what they hold together without asking each.
-    pub(crate) fn counted_in(mut self, total: Arc<AtomicUsize>) -> Self {
+    /// Counts the bytes and the chunks of this queue in the totals as well,
+    /// so that the owner of several queues knows what they hold together
+    /// without asking each.
+    pub(crate) fn counted_in(
+        mut self,
+        total_bytes: Arc<AtomicUsize>,
+        total_chunks: Arc<AtomicUsize>,
+    ) -> Self {
         debug_assert!(self.n_bytes == 0 && self.total_bytes.is_none());
-        self.total_bytes = Some(total);
+        self.total_bytes = Some(total_bytes);
+        self.total_chunks = Some(total_chunks);
         self
     }
 
@@ -233,6 +261,7 @@ impl ReassemblyQueue {
                     return Err(Error::ErrInboundPacketTooLarge);
                 }
                 self.add_num_bytes(size);
+                self.add_num_chunks(1);
                 self.unordered
                     .push_back(Chunks::new(0, chunk.payload_type, vec![chunk]));
                 return Ok(true);
@@ -266,6 +295,7 @@ impl ReassemblyQueue {
                 return Err(Error::ErrInboundPacketTooLarge);
             }
             self.add_num_bytes(size);
+            self.add_num_chunks(1);
 
             // From here on `at` is the run that takes the chunk.
             let runs = &mut self.unordered_chunks;
@@ -317,6 +347,7 @@ impl ReassemblyQueue {
             }
 
             self.add_num_bytes(size);
+            self.add_num_chunks(1);
 
             let at = found.unwrap_or_else(|| {
                 // The sets stay sorted when the new SSN is less than half
@@ -373,6 +404,7 @@ impl ReassemblyQueue {
         };
 
         self.subtract_num_bytes(chunks.len());
+        self.subtract_num_chunks(chunks.chunks.len());
 
         Some(chunks)
     }
@@ -388,6 +420,13 @@ impl ReassemblyQueue {
                 n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
             });
         self.subtract_num_bytes(num_bytes);
+        let num_chunks = self
+            .ordered
+            .iter()
+            .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
+            .map(|s| s.chunks.len())
+            .sum();
+        self.subtract_num_chunks(num_chunks);
 
         self.ordered
             .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
@@ -441,6 +480,13 @@ impl ReassemblyQueue {
             .map(|chunk| chunk.user_data.len())
             .sum();
         self.subtract_num_bytes(num_bytes);
+        let num_chunks = self
+            .ordered
+            .iter()
+            .filter(is_abandoned_partial)
+            .map(|chunks| chunks.chunks.len())
+            .sum();
+        self.subtract_num_chunks(num_chunks);
         self.ordered.retain(|chunks| {
             !sna16lte(chunks.ssn, last_ssn)
                 || chunks.is_complete()
@@ -539,6 +585,7 @@ impl ReassemblyQueue {
             run.n_bytes -= n_bytes;
             let emptied = run.chunks.is_empty();
             self.subtract_num_bytes(n_bytes);
+            self.subtract_num_chunks(n_chunks);
             if !emptied {
                 break;
             }
@@ -553,6 +600,36 @@ impl ReassemblyQueue {
         }
     }
 
+    /// Gives up one unread chunk and returns the size of its user data. The
+    /// chunk has to carry the highest TSN held of its message, which it does
+    /// when chunks are given up from the highest TSN down. `None` if it is
+    /// not held that way. Complete unordered messages are left alone, they
+    /// are ready to read.
+    pub(crate) fn evict(&mut self, tsn: u32, ssn: u16, unordered: bool) -> Option<usize> {
+        let (sets, at) = if unordered {
+            // The last run that starts at or before this TSN.
+            let runs = &mut self.unordered_chunks;
+            let after = runs.partition_point(|run| sna32lte(run.chunks[0].tsn, tsn));
+            (runs, after.checked_sub(1)?)
+        } else {
+            // As in `push`, every set is looked at when they are not sorted.
+            let at = if self.ordered_is_sorted {
+                self.ordered.partition_point(|s| sna16lt(s.ssn, ssn))
+            } else {
+                self.ordered.iter().position(|s| s.ssn == ssn)?
+            };
+            (&mut self.ordered, at)
+        };
+        let set = sets.get_mut(at).filter(|s| unordered || s.ssn == ssn)?;
+        let size = set.take_last(tsn)?.user_data.len();
+        if set.chunks.is_empty() {
+            sets.remove(at);
+        }
+        self.subtract_num_bytes(size);
+        self.subtract_num_chunks(1);
+        Some(size)
+    }
+
     pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
         let n_bytes = n_bytes.min(self.n_bytes);
         self.n_bytes -= n_bytes;
@@ -563,5 +640,20 @@ impl ReassemblyQueue {
 
     pub(crate) fn get_num_bytes(&self) -> usize {
         self.n_bytes
+    }
+
+    fn add_num_chunks(&mut self, n_chunks: usize) {
+        self.n_chunks += n_chunks;
+        if let Some(total) = &self.total_chunks {
+            total.fetch_add(n_chunks, Ordering::Relaxed);
+        }
+    }
+
+    fn subtract_num_chunks(&mut self, n_chunks: usize) {
+        let n_chunks = n_chunks.min(self.n_chunks);
+        self.n_chunks -= n_chunks;
+        if let Some(total) = &self.total_chunks {
+            total.fetch_sub(n_chunks, Ordering::Relaxed);
+        }
     }
 }

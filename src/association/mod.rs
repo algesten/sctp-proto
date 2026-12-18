@@ -71,6 +71,12 @@ mod association_test;
 #[cfg(test)]
 mod timed_reliability_test;
 
+/// The most unread DATA chunks kept at once.
+///
+/// The receive window counts user data only, so it does not limit chunks
+/// that carry little data.
+const MAX_RECEIVE_CHUNKS: usize = 1 << 16;
+
 /// Reasons why an association might be lost
 #[non_exhaustive]
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -284,6 +290,9 @@ pub struct Association {
     /// User data in the reassembly queues of all streams, counted by the
     /// queues themselves.
     reassembly_bytes: Arc<AtomicUsize>,
+    /// DATA chunks in the reassembly queues of all streams, counted the same
+    /// way.
+    reassembly_chunks: Arc<AtomicUsize>,
     /// A stream that had a message to read when it was last looked at.
     readable_stream: Option<StreamId>,
     payload_queue: PayloadQueue,
@@ -389,6 +398,7 @@ impl Default for Association {
             my_cookie: None,
 
             reassembly_bytes: Arc::default(),
+            reassembly_chunks: Arc::default(),
             readable_stream: None,
             payload_queue: PayloadQueue::default(),
             outbound_queue: OutboundQueue::default(),
@@ -853,10 +863,15 @@ impl Association {
     }
 
     fn receive_capacity_exhausted(&mut self) -> bool {
+        self.payload_queue.is_empty() && self.receive_buffer_stuck()
+    }
+
+    /// The receive buffer is full and nothing in it can be read, so reading
+    /// cannot make room.
+    fn receive_buffer_stuck(&mut self) -> bool {
         self.get_my_receiver_window_credit() == 0
             && (!self.deferred_reset_data.is_empty()
                 || self.reassembly_bytes.load(Ordering::Relaxed) > 0)
-            && self.payload_queue.is_empty()
             && !self.has_readable_stream()
     }
 
@@ -2480,41 +2495,20 @@ impl Association {
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
         let mut stream_handle_data = false;
         let mut defer_stream_data = false;
+        let mut dropped = false;
         if can_push && self.data_is_above_pending_reset(d) {
-            if self.get_my_receiver_window_credit() > 0 {
+            if self.admit_data(d) {
                 defer_stream_data = true;
-            } else if let Some(last_tsn) = self.payload_queue.get_last_tsn_received() {
-                if sna32lt(d.tsn, *last_tsn) {
-                    debug!(
-                        "[{}] receive buffer full, but accepted deferred \
-                        reset DATA as missing chunk tsn={} ssn={}",
-                        self.side, d.tsn, d.stream_sequence_number
-                    );
-                    defer_stream_data = true;
-                }
+            } else {
+                dropped = true;
             }
         } else if can_push {
             if self.get_or_create_stream(d.stream_identifier).is_some() {
-                if self.get_my_receiver_window_credit() > 0 {
+                if self.admit_data(d) {
                     // Pass the new chunk to stream level as soon as it arrives
                     stream_handle_data = true;
                 } else {
-                    // Receive buffer is full
-                    if let Some(last_tsn) = self.payload_queue.get_last_tsn_received() {
-                        if sna32lt(d.tsn, *last_tsn) {
-                            debug!(
-                                "[{}] receive buffer full, but accepted \
-                                as missing chunk tsn={} ssn={}",
-                                self.side, d.tsn, d.stream_sequence_number
-                            );
-                            stream_handle_data = true;
-                        }
-                    } else {
-                        debug!(
-                            "[{}] receive buffer full. dropping DATA with tsn={} ssn={}",
-                            self.side, d.tsn, d.stream_sequence_number
-                        );
-                    }
+                    dropped = true;
                 }
             } else {
                 // silently discard the data. (sender will retry on T3-rtx timeout)
@@ -2524,18 +2518,29 @@ impl Association {
             }
         }
 
-        let immediate_sack = d.immediate_sack;
+        // In a stuck buffer only the next chunk in order can change anything.
+        // If room cannot be made even for that one, give up on the
+        // association.
+        if dropped && d.tsn == self.peer_last_tsn.wrapping_add(1) && self.receive_buffer_stuck() {
+            return Err(Error::ErrReceiveBufferExhausted);
+        }
+
+        // RFC 9260 section 6.2: a dropped chunk MUST get a SACK right away,
+        // and MUST NOT be listed in it.
+        let immediate_sack = d.immediate_sack || dropped;
 
         if defer_stream_data {
             self.validate_deferred_reset_data(d)?;
-            if self.payload_queue.push(d.clone(), self.peer_last_tsn) {
+            let record = Self::received_tsn_record(d);
+            if self.payload_queue.push(record, self.peer_last_tsn) {
                 self.deferred_reset_data.insert(d.tsn, d.clone());
             }
         } else if stream_handle_data {
             if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
                 let queued = s.handle_data(d)?;
                 // Only commit to payload_queue after reassembly accepts the chunk
-                self.payload_queue.push(d.clone(), self.peer_last_tsn);
+                self.payload_queue
+                    .push(Self::received_tsn_record(d), self.peer_last_tsn);
                 self.events.push_back(Event::DatagramReceived);
                 if queued && s.reassembly_queue.is_readable() {
                     self.readable_stream = Some(d.stream_identifier);
@@ -2616,6 +2621,105 @@ impl Association {
         Ok(reply)
     }
 
+    /// Whether there is room to store this DATA chunk.
+    ///
+    /// A full buffer drops the chunk. The one exception is the next chunk in
+    /// order when nothing held can be read, see `make_room_for`.
+    ///
+    /// A peer that respects the window keeps room for its missing chunks, so
+    /// its retransmissions normally fit without that exception.
+    ///
+    /// A chunk more than 65,535 TSNs past the cumulative TSN is dropped too.
+    /// A SACK cannot acknowledge it (16-bit offsets, RFC 9260 section 3.3.4),
+    /// and this limits how many TSNs are remembered above a gap.
+    fn admit_data(&mut self, d: &ChunkPayloadData) -> bool {
+        let ahead = d.tsn.wrapping_sub(self.peer_last_tsn);
+        if ahead > u32::from(u16::MAX) {
+            debug!(
+                "[{}] tsn={} is too far ahead of cumulative tsn={}. dropping DATA",
+                self.side, d.tsn, self.peer_last_tsn
+            );
+            return false;
+        }
+        if self.get_my_receiver_window_credit() > 0 || self.make_room_for(d) {
+            return true;
+        }
+        debug!(
+            "[{}] receive buffer full. dropping DATA with tsn={} ssn={}",
+            self.side, d.tsn, d.stream_sequence_number
+        );
+        false
+    }
+
+    /// Makes room in a full buffer for the next chunk in order, when nothing
+    /// held can be read.
+    ///
+    /// Unread DATA above the chunk is given up, highest TSN first, until at
+    /// least the chunk's size is free. The given-up TSNs are forgotten, so
+    /// the next SACK no longer lists them and the peer sends them again. This
+    /// is the eviction RFC 9260 section 6.2 recommends, kept to the one chunk
+    /// that moves the cumulative TSN.
+    ///
+    /// The chunk takes no more room than it frees, so the buffer does not
+    /// grow.
+    fn make_room_for(&mut self, d: &ChunkPayloadData) -> bool {
+        if d.tsn != self.peer_last_tsn.wrapping_add(1) || !self.receive_buffer_stuck() {
+            return false;
+        }
+        let needed = d.user_data.len();
+        let mut freed = 0;
+        let mut given_up = vec![];
+        // Every remembered TSN is above the cumulative TSN, so above `d`.
+        for &tsn in self.payload_queue.sorted.iter().rev() {
+            if !given_up.is_empty() && freed >= needed {
+                break;
+            }
+            let Some(record) = self.payload_queue.get(tsn) else {
+                continue;
+            };
+            let bytes = match self.deferred_reset_data.remove(&tsn) {
+                Some(held) => Some(held.user_data.len()),
+                // `None` when the application has already read the chunk.
+                None => self
+                    .streams
+                    .get_mut(&record.stream_identifier)
+                    .and_then(|s| {
+                        s.reassembly_queue.evict(
+                            tsn,
+                            record.stream_sequence_number,
+                            record.unordered,
+                        )
+                    }),
+            };
+            if let Some(bytes) = bytes {
+                freed += bytes;
+                given_up.push(tsn);
+            }
+        }
+        if given_up.is_empty() {
+            return false;
+        }
+        debug!(
+            "[{}] receive buffer full. gave up {} DATA above tsn={} to make room for it",
+            self.side,
+            given_up.len(),
+            d.tsn
+        );
+        self.payload_queue.forget(&given_up);
+        // The peer has to learn at once that these TSNs are no longer held.
+        self.ack_state = AckState::Immediate;
+        freed >= needed
+    }
+
+    /// A copy without the user data. The payload queue only needs the TSN,
+    /// and data already read must not stay in memory while a gap is open.
+    fn received_tsn_record(d: &ChunkPayloadData) -> ChunkPayloadData {
+        ChunkPayloadData {
+            user_data: Bytes::new(),
+            ..d.clone()
+        }
+    }
+
     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
         trace!(
             "[{}] {}, SACK: cumTSN={} a_rwnd={}",
@@ -2679,6 +2783,12 @@ impl Association {
             }
         }
 
+        self.process_fast_retransmission(d.cumulative_tsn_ack, htna, cum_tsn_ack_point_advanced)?;
+
+        // Restore outstanding bytes after measuring newly acknowledged data
+        // and before computing the peer's remaining receive window.
+        self.outbound_queue.restore_missing_gap_acks(d);
+
         // New rwnd value
         // RFC 4960 sec 6.2.1.  Processing a Received SACK
         // D)
@@ -2693,8 +2803,6 @@ impl Association {
         } else {
             self.rwnd = d.advertised_receiver_window_credit - bytes_outstanding;
         }
-
-        self.process_fast_retransmission(d.cumulative_tsn_ack, htna, cum_tsn_ack_point_advanced)?;
 
         if self.use_forward_tsn {
             self.advance_peer_tsn_ack_point();
@@ -3141,7 +3249,7 @@ impl Association {
         while sna32lte(i, d.cumulative_tsn_ack) {
             if let Some(c) = self.outbound_queue.pop(i) {
                 newly_acked_data |= !c.acked && c.nsent > 0;
-                if !c.acked && !c.abandoned {
+                if !c.credit_released && !c.abandoned {
                     let n_bytes_acked = c.user_data.len() as i64;
 
                     // Sum the number of bytes acknowledged per stream
@@ -3608,20 +3716,29 @@ impl Association {
         }
     }
 
-    /// The reassembly queue of a stream. Its bytes count against the receive
-    /// window.
+    /// The reassembly queue of a stream. Its bytes and its chunks count
+    /// against the receive window.
     fn new_reassembly_queue(&self, stream_identifier: StreamId) -> ReassemblyQueue {
-        ReassemblyQueue::new(stream_identifier, self.max_receive_message_size)
-            .counted_in(self.reassembly_bytes.clone())
+        ReassemblyQueue::new(stream_identifier, self.max_receive_message_size).counted_in(
+            self.reassembly_bytes.clone(),
+            self.reassembly_chunks.clone(),
+        )
     }
 
     pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
         let mut bytes_queued = self.reassembly_bytes.load(Ordering::Relaxed) as u32;
+        let chunks_queued =
+            self.reassembly_chunks.load(Ordering::Relaxed) + self.deferred_reset_data.len();
         for chunk in self.deferred_reset_data.values() {
             bytes_queued += chunk.user_data.len() as u32;
         }
 
-        self.max_receive_buffer_size.saturating_sub(bytes_queued)
+        // The window shrinks with whichever fills first, bytes or chunks.
+        let bytes_free = self.max_receive_buffer_size.saturating_sub(bytes_queued);
+        let chunks_free = MAX_RECEIVE_CHUNKS.saturating_sub(chunks_queued) as u64;
+        let scaled =
+            chunks_free * u64::from(self.max_receive_buffer_size) / MAX_RECEIVE_CHUNKS as u64;
+        bytes_free.min(scaled as u32)
     }
 
     /// gather_outbound gathers outgoing packets. The returned bool value set to

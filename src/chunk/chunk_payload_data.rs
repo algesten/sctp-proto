@@ -100,6 +100,8 @@ pub struct ChunkPayloadData {
 
     /// Whether this data chunk was acknowledged (received by peer)
     pub(crate) acked: bool,
+    /// Stream credit is released only once, even if a Gap ACK is withdrawn.
+    pub(crate) credit_released: bool,
     /// Missing reports saturate at the fast-retransmit threshold of three.
     pub(crate) miss_indicator: u8,
 
@@ -132,6 +134,7 @@ impl Default for ChunkPayloadData {
             payload_type: PayloadProtocolIdentifier::default(),
             user_data: Bytes::new(),
             acked: false,
+            credit_released: false,
             miss_indicator: 0,
             message_id: 0,
             abandoned: false,
@@ -212,6 +215,7 @@ impl Chunk for ChunkPayloadData {
             user_data,
 
             acked: false,
+            credit_released: false,
             miss_indicator: 0,
             message_id: 0,
             abandoned: false,

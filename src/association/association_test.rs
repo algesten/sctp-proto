@@ -3692,6 +3692,45 @@ fn test_gap_sack_wraps_tsn() -> Result<()> {
 }
 
 #[test]
+fn withdrawn_gap_ack_restores_flight_bytes_without_releasing_credit_twice() -> Result<()> {
+    use crate::chunk::chunk_selective_ack::GapAckBlock;
+
+    let now = Instant::now();
+    for base in [0, u32::MAX - 1] {
+        let mut a = association_with_inflight_data(base, now);
+        a.create_stream(1, false, PayloadProtocolIdentifier::Binary)
+            .expect("create stream");
+        let stream = a.streams.get_mut(&1).expect("stream");
+        stream.first_message_id = 0;
+        stream.buffered_amount = 21;
+        let mut sack = ChunkSelectiveAck {
+            cumulative_tsn_ack: base,
+            gap_ack_blocks: vec![GapAckBlock { start: 2, end: 2 }],
+            advertised_receiver_window_credit: 100,
+            ..Default::default()
+        };
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.outbound_queue.inflight_bytes(), 14);
+        assert_eq!(a.stream(1)?.buffered_amount()?, 14);
+
+        sack.gap_ack_blocks.clear();
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.outbound_queue.inflight_bytes(), 21);
+        assert_eq!(a.rwnd, 79);
+        sack.gap_ack_blocks.push(GapAckBlock { start: 2, end: 2 });
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.stream(1)?.buffered_amount()?, 14);
+
+        sack.gap_ack_blocks.clear();
+        sack.cumulative_tsn_ack = base.wrapping_add(2);
+        a.handle_sack(&sack, now)?;
+        assert_eq!(a.outbound_queue.inflight_bytes(), 7);
+        assert_eq!(a.stream(1)?.buffered_amount()?, 7);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_fast_recovery_wraps_tsn() -> Result<()> {
     let now = Instant::now();
     for cumulative_tsn in [10, u32::MAX - 1, u32::MAX] {
@@ -5177,20 +5216,22 @@ fn test_receive_capacity_gap_fill_and_duplicates() -> Result<()> {
     let initial_tsn = a.peer_last_tsn;
     // Lose the beginning fragment and reorder the ending fragment. Accepted
     // duplicates do not consume extra storage or turn gap recovery into failure.
-    for index in (2..=33).rev() {
-        let chunk = receive_capacity_fragment(initial_tsn.wrapping_add(index), false, index == 33);
+    // The message is one window long, so there is still room for the lost
+    // fragment when it arrives.
+    for index in (2..=32).rev() {
+        let chunk = receive_capacity_fragment(initial_tsn.wrapping_add(index), false, index == 32);
         a.handle_data(&chunk)?;
         let credit = a.get_my_receiver_window_credit();
         a.handle_data(&chunk)?;
         assert_eq!(a.get_my_receiver_window_credit(), credit);
     }
-    assert_eq!(a.get_my_receiver_window_credit(), 0);
+    assert_eq!(a.get_my_receiver_window_credit(), 1024);
     a.handle_data(&receive_capacity_fragment(
         initial_tsn.wrapping_add(1),
         true,
         false,
     ))?;
-    assert_eq!(a.peer_last_tsn, initial_tsn.wrapping_add(33));
+    assert_eq!(a.peer_last_tsn, initial_tsn.wrapping_add(32));
     assert_eq!(a.get_my_receiver_window_credit(), 0);
     assert!(a.stream(1)?.read()?.is_some());
     assert_eq!(a.get_my_receiver_window_credit(), 32 * 1024);
@@ -5412,6 +5453,763 @@ fn test_receive_capacity_detected_when_last_readable_stream_stops() -> Result<()
         }
     )));
     Ok(())
+}
+
+const GAP_WINDOW: u32 = 32 * 1024;
+const GAP_CHUNK: usize = 1024;
+/// The window plus the one chunk that crosses it.
+const GAP_BOUND: usize = GAP_WINDOW as usize + GAP_CHUNK;
+
+/// The farthest TSN the receiver accepts.
+const GAP_FAR_TSN: u32 = u16::MAX as u32;
+
+#[test]
+fn test_receive_capacity_open_gap_does_not_lift_receive_window() -> Result<()> {
+    for unordered in [false, true] {
+        let mut a = receive_capacity_gap_association();
+        receive_capacity_open_far_gap(&mut a)?;
+        // TSN 1 never arrives. Each chunk starts a message that never ends.
+        let mut most_held = 0;
+        for index in 0..1000u32 {
+            let chunk = receive_capacity_partial(2 + index, index as u16, unordered);
+            receive_capacity_datagram(&mut a, chunk)?;
+            let held = receive_capacity_bytes_held(&a);
+            assert!(
+                held <= GAP_BOUND,
+                "RFC 9260 section 6.2: {held} bytes held against a {GAP_WINDOW}-byte \
+                 window (unordered={unordered})"
+            );
+            most_held = most_held.max(held);
+            if a.is_closed() {
+                break;
+            }
+        }
+        // Nothing was stored once the buffer was full. TSN 1 could still make
+        // room, so the association waits for it.
+        assert_eq!(
+            most_held,
+            1 + 32 * GAP_CHUNK,
+            "a full buffer drops a gap fill"
+        );
+        assert!(!a.is_closed());
+
+        // TSN 1 arrives and the two highest TSNs are given up for it. The
+        // buffer is still full of DATA nobody can read, and now no gap is
+        // left, so the association ends.
+        let mut first = receive_capacity_partial(1, 0, unordered);
+        first.stream_identifier = 2;
+        receive_capacity_datagram(&mut a, first)?;
+        assert_receive_capacity_gave_up(&mut a)?;
+    }
+    Ok(())
+}
+
+fn receive_capacity_gap_association() -> Association {
+    let mut a =
+        create_association(TransportConfig::default().with_max_receive_buffer_size(GAP_WINDOW));
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 0;
+    a
+}
+
+/// One chunk with a TSN far ahead. Every later chunk then fills a gap.
+fn receive_capacity_open_far_gap(a: &mut Association) -> Result<()> {
+    receive_capacity_datagram(
+        a,
+        ChunkPayloadData {
+            tsn: GAP_FAR_TSN,
+            stream_identifier: 0,
+            beginning_fragment: true,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        },
+    )
+}
+
+/// The first fragment of a message that never completes.
+fn receive_capacity_partial(tsn: u32, ssn: u16, unordered: bool) -> ChunkPayloadData {
+    ChunkPayloadData {
+        stream_sequence_number: ssn,
+        unordered,
+        ..receive_capacity_fragment(tsn, true, false)
+    }
+}
+
+/// Unread bytes the association holds.
+fn receive_capacity_bytes_held(a: &Association) -> usize {
+    a.streams
+        .values()
+        .map(StreamState::get_num_bytes_in_reassembly_queue)
+        .sum::<usize>()
+        + a.deferred_reset_data
+            .values()
+            .map(|chunk| chunk.user_data.len())
+            .sum::<usize>()
+}
+
+/// The association ended with an Out of Resource ABORT.
+fn assert_receive_capacity_gave_up(a: &mut Association) -> Result<()> {
+    assert!(a.is_closed());
+    assert!(core::iter::from_fn(|| a.poll()).any(|event| matches!(
+        event,
+        Event::AssociationLost {
+            reason: AssociationError::ReceiveBufferExhausted
+        }
+    )));
+    let packets = a.gather_outbound(Instant::now()).0;
+    assert_eq!(packets.len(), 1);
+    let packet = crate::packet::PartialDecode::unmarshal(&packets[0])?.finish()?;
+    let abort = packet.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkAbort>()
+        .expect("RFC 9260 section 3.3.10.4: Out of Resource travels in an ABORT");
+    assert_eq!(abort.error_causes[0].code, crate::chunk::OUT_OF_RESOURCE);
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_next_cumulative_tsn_does_not_lift_receive_window() -> Result<()> {
+    for unordered in [false, true] {
+        let mut a = receive_capacity_gap_association();
+        receive_capacity_open_far_gap(&mut a)?;
+        // The chunks arrive in order, but no message ever completes.
+        let mut most_held = 0;
+        for tsn in 1..=1000u32 {
+            let chunk = receive_capacity_partial(tsn, tsn as u16, unordered);
+            receive_capacity_datagram(&mut a, chunk)?;
+            let held = receive_capacity_bytes_held(&a);
+            assert!(
+                held <= GAP_BOUND,
+                "RFC 9260 section 6.2: {held} bytes held against a {GAP_WINDOW}-byte \
+                 window (unordered={unordered})"
+            );
+            most_held = most_held.max(held);
+            if a.is_closed() {
+                break;
+            }
+        }
+        assert_eq!(
+            most_held,
+            1 + 32 * GAP_CHUNK,
+            "a full buffer drops the next chunk in order too"
+        );
+        assert_eq!(a.peer_last_tsn, 32);
+        assert_receive_capacity_gave_up(&mut a)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_zero_window_gap_fill_waits_for_a_read() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    receive_capacity_open_far_gap(&mut a)?;
+    // TSN 1 is a complete, unread message. TSN 2..=32 fill the buffer with
+    // messages that never complete.
+    let mut complete = receive_capacity_fragment(1, true, true);
+    complete.stream_identifier = 2;
+    receive_capacity_datagram(&mut a, complete)?;
+    for tsn in 2..=32 {
+        receive_capacity_datagram(&mut a, receive_capacity_partial(tsn, tsn as u16, false))?;
+    }
+    assert_eq!(a.peer_last_tsn, 32);
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+    assert_eq!(receive_capacity_bytes_held(&a), 1 + 32 * GAP_CHUNK);
+
+    // The buffer is full, so the next chunk is dropped and the peer is told.
+    a.ack_state = AckState::Idle;
+    receive_capacity_datagram(&mut a, receive_capacity_partial(33, 33, false))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, 32, "a full buffer drops a gap fill");
+    assert_eq!(
+        a.ack_state,
+        AckState::Immediate,
+        "RFC 9260 section 6.2: a dropped chunk MUST be answered with a SACK \
+         right away"
+    );
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (32, 0, vec![(65503, 65503)]),
+        "RFC 9260 section 6.2: a dropped chunk MUST NOT appear in the SACK"
+    );
+
+    // A read makes room, and the same chunk is then accepted.
+    assert!(a.stream(2)?.read()?.is_some());
+    assert_eq!(a.get_my_receiver_window_credit(), GAP_CHUNK as u32 - 1);
+    receive_capacity_datagram(&mut a, receive_capacity_partial(33, 33, false))?;
+    assert_eq!(a.peer_last_tsn, 33);
+    assert_eq!(receive_capacity_bytes_held(&a), 1 + 32 * GAP_CHUNK);
+
+    // The buffer is full again, and this time nothing in it can be read.
+    // The next refused chunk ends the association.
+    assert!(!a.is_closed());
+    receive_capacity_datagram(&mut a, receive_capacity_partial(34, 34, false))?;
+    assert_eq!(a.peer_last_tsn, 33);
+    assert_receive_capacity_gave_up(&mut a)
+}
+
+/// (cumulative TSN ack, a_rwnd, gap ack blocks as start and end offsets)
+type SackSummary = (u32, u32, Vec<(u16, u16)>);
+
+/// The SACK the association would send now.
+fn receive_capacity_sack(a: &mut Association) -> Result<SackSummary> {
+    a.ack_state = AckState::Immediate;
+    let packets = a.gather_outbound_sack_packets(vec![]);
+    let packet = crate::packet::PartialDecode::unmarshal(&packets[0])?.finish()?;
+    let sack = packet.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkSelectiveAck>()
+        .unwrap();
+    Ok((
+        sack.cumulative_tsn_ack,
+        sack.advertised_receiver_window_credit,
+        sack.gap_ack_blocks
+            .iter()
+            .map(|block| (block.start, block.end))
+            .collect(),
+    ))
+}
+
+#[test]
+fn test_receive_capacity_open_gap_does_not_lift_window_for_deferred_reset_data() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    assert!(
+        a.create_stream(1, false, PayloadProtocolIdentifier::Binary)
+            .is_some()
+    );
+    // TSN 1 never arrives, so the reset stays pending and later DATA on
+    // stream 1 is held aside.
+    let request: Box<dyn Param + Send + Sync> = Box::new(ParamOutgoingResetRequest {
+        reconfig_request_sequence_number: 7,
+        reconfig_response_sequence_number: u32::MAX,
+        sender_last_tsn: 1,
+        stream_identifiers: vec![1],
+    });
+    a.handle_reconfig_param(&request, &mut vec![])?;
+    assert!(a.reconfig_requests.contains_key(&7));
+    receive_capacity_open_far_gap(&mut a)?;
+    let mut most_deferred = 0;
+    for index in 0..200u32 {
+        receive_capacity_datagram(
+            &mut a,
+            receive_capacity_partial(2 + index, index as u16, false),
+        )?;
+        let held = receive_capacity_bytes_held(&a);
+        assert!(
+            held <= GAP_BOUND,
+            "RFC 9260 section 6.2: {held} bytes held against a {GAP_WINDOW}-byte window"
+        );
+        most_deferred = most_deferred.max(a.deferred_reset_data.len());
+        if a.is_closed() {
+            break;
+        }
+    }
+    assert_eq!(most_deferred, 32);
+    assert!(!a.is_closed());
+
+    // TSN 1 arrives as a complete message. The two highest TSNs are given up
+    // for it, one of them held aside behind the reset.
+    let mut first = receive_capacity_fragment(1, true, true);
+    first.stream_identifier = 2;
+    receive_capacity_datagram(&mut a, first)?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, 32);
+    assert!(receive_capacity_bytes_held(&a) <= GAP_BOUND);
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (32, 0, vec![]),
+        "RFC 9260 section 6.2: a dropped chunk MUST NOT appear in the SACK"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_loss_within_window_recovers_without_zero_window_exception() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // The peer sends one window of data, TSN 1..=32, and stops. TSN 1 and 3
+    // are lost.
+    let message = |tsn: u32| ChunkPayloadData {
+        stream_sequence_number: (tsn - 1) as u16,
+        ..receive_capacity_fragment(tsn, true, true)
+    };
+    for tsn in (2..=32).filter(|tsn| *tsn != 3) {
+        receive_capacity_datagram(&mut a, message(tsn))?;
+    }
+    // The room for the two lost chunks is still free.
+    assert!(a.stream(1)?.read()?.is_none());
+    assert_eq!(a.get_my_receiver_window_credit(), 2 * GAP_CHUNK as u32);
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (0, 2 * GAP_CHUNK as u32, vec![(2, 2), (4, 32)])
+    );
+
+    // Both arrive later, out of order, and both fit.
+    receive_capacity_datagram(&mut a, message(3))?;
+    assert_eq!(a.peer_last_tsn, 0);
+    receive_capacity_datagram(&mut a, message(1))?;
+    assert_eq!(a.peer_last_tsn, 32);
+    assert!(!a.is_closed());
+    assert_eq!(receive_capacity_sack(&mut a)?, (32, 0, vec![]));
+
+    for _ in 1..=32 {
+        assert!(a.stream(1)?.read()?.is_some());
+    }
+    assert!(a.stream(1)?.read()?.is_none());
+    assert_eq!(a.get_my_receiver_window_credit(), GAP_WINDOW);
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_zero_window_drops_gap_fill_until_read() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // The peer sends more than the window. TSN 2 and 4..=34 fill the buffer
+    // while TSN 1 and 3 are still missing.
+    let message = |tsn: u32| ChunkPayloadData {
+        unordered: true,
+        ..receive_capacity_fragment(tsn, true, true)
+    };
+    for tsn in (2..=34).filter(|tsn| *tsn != 3) {
+        receive_capacity_datagram(&mut a, message(tsn))?;
+    }
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+
+    // The buffer is full, so both gap fills are dropped.
+    for tsn in [3, 1] {
+        a.ack_state = AckState::Idle;
+        receive_capacity_datagram(&mut a, message(tsn))?;
+        assert!(!a.is_closed());
+        assert_eq!(a.peer_last_tsn, 0);
+        assert_eq!(
+            receive_capacity_bytes_held(&a),
+            GAP_WINDOW as usize,
+            "a full buffer drops a gap fill"
+        );
+        assert_eq!(
+            a.ack_state,
+            AckState::Immediate,
+            "RFC 9260 section 6.2: a dropped chunk MUST be answered with a SACK \
+             right away"
+        );
+        assert_eq!(
+            receive_capacity_sack(&mut a)?,
+            (0, 0, vec![(2, 2), (4, 34)]),
+            "RFC 9260 section 6.2: a dropped chunk MUST NOT appear in the SACK"
+        );
+    }
+
+    // Each read makes room for one of them.
+    assert!(a.stream(1)?.read()?.is_some());
+    receive_capacity_datagram(&mut a, message(1))?;
+    assert_eq!(a.peer_last_tsn, 2);
+    assert!(a.stream(1)?.read()?.is_some());
+    receive_capacity_datagram(&mut a, message(3))?;
+    assert_eq!(a.peer_last_tsn, 34);
+    assert_eq!(receive_capacity_sack(&mut a)?, (34, 0, vec![]));
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_zero_window_drop_is_sacked_immediately() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    for tsn in 1..=32 {
+        receive_capacity_datagram(&mut a, receive_capacity_fragment(tsn, tsn == 1, tsn == 32))?;
+    }
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+    // No gap is open. TSN 33 is new data.
+    a.ack_state = AckState::Idle;
+    let mut next = receive_capacity_fragment(33, true, true);
+    next.stream_identifier = 2;
+    receive_capacity_datagram(&mut a, next)?;
+    assert_eq!(a.peer_last_tsn, 32);
+    assert_eq!(
+        a.ack_state,
+        AckState::Immediate,
+        "RFC 9260 section 6.2: a dropped chunk MUST be answered with a SACK \
+         right away"
+    );
+    assert_eq!(receive_capacity_sack(&mut a)?, (32, 0, vec![]));
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_delivered_data_is_not_retained_above_gap() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // TSN 1 never arrives. Every later message is read at once, so the buffer
+    // stays empty.
+    for tsn in 2..=201 {
+        let mut chunk = receive_capacity_fragment(tsn, true, true);
+        chunk.unordered = true;
+        receive_capacity_datagram(&mut a, chunk)?;
+        assert!(a.stream(1)?.read()?.is_some());
+        assert_eq!(a.get_my_receiver_window_credit(), GAP_WINDOW);
+    }
+    assert_eq!(a.peer_last_tsn, 0);
+    assert_eq!(a.payload_queue.len(), 200);
+    assert_eq!(
+        a.payload_queue.get_num_bytes(),
+        0,
+        "data the application already read must not stay in memory while a gap is open"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_tsn_too_far_ahead_is_dropped() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    let message = |tsn: u32| ChunkPayloadData {
+        unordered: true,
+        ..receive_capacity_fragment(tsn, true, true)
+    };
+
+    // One past the farthest TSN a SACK can acknowledge.
+    a.ack_state = AckState::Idle;
+    receive_capacity_datagram(&mut a, message(GAP_FAR_TSN + 1))?;
+    assert_eq!(a.payload_queue.len(), 0);
+    assert_eq!(receive_capacity_bytes_held(&a), 0);
+    assert_eq!(a.ack_state, AckState::Immediate);
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (0, GAP_WINDOW, vec![]),
+        "RFC 9260 section 6.2: a dropped chunk MUST NOT appear in the SACK"
+    );
+
+    // The farthest one is accepted and acknowledged.
+    receive_capacity_datagram(&mut a, message(GAP_FAR_TSN))?;
+    assert_eq!(a.payload_queue.len(), 1);
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (0, GAP_WINDOW - GAP_CHUNK as u32, vec![(65535, 65535)])
+    );
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_remembered_tsns_are_bounded_above_a_gap() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // TSN 1 never arrives. Every later message is read at once, so the buffer
+    // stays empty and only the list of received TSNs can grow.
+    let message = |tsn: u32| ChunkPayloadData {
+        unordered: true,
+        ..receive_capacity_fragment(tsn, true, true)
+    };
+    for tsn in 2..=70_000 {
+        a.handle_data(&message(tsn))?;
+        while a.stream(1)?.read()?.is_some() {}
+    }
+    assert_eq!(a.peer_last_tsn, 0);
+    assert_eq!(
+        a.payload_queue.len(),
+        GAP_FAR_TSN as usize - 1,
+        "TSNs too far ahead of the gap must not be remembered"
+    );
+
+    // The missing chunk still gets in and closes the gap.
+    a.handle_data(&message(1))?;
+    assert_eq!(a.peer_last_tsn, GAP_FAR_TSN);
+    assert_eq!(a.payload_queue.len(), 0);
+    a.handle_data(&message(GAP_FAR_TSN + 1))?;
+    assert_eq!(a.peer_last_tsn, GAP_FAR_TSN + 1);
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_chunk_count_closes_the_window() -> Result<()> {
+    // One byte per chunk. The bytes alone never fill a 1 MiB window.
+    let mut a = create_association(TransportConfig::default());
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 0;
+    let window = a.max_receive_buffer_size;
+
+    // TSN 1 is a complete message the application has not read yet.
+    let mut complete = receive_capacity_fragment(1, true, true);
+    complete.stream_identifier = 1000;
+    a.handle_data(&complete)?;
+
+    // The rest start messages that never complete, spread over streams.
+    let partial = |tsn: u32| ChunkPayloadData {
+        tsn,
+        stream_identifier: (tsn % 256) as u16,
+        beginning_fragment: true,
+        user_data: Bytes::from_static(&[0]),
+        ..Default::default()
+    };
+    let cap = MAX_RECEIVE_CHUNKS as u32;
+    for tsn in 2..=cap {
+        assert!(a.get_my_receiver_window_credit() > 0);
+        if tsn == cap / 2 + 1 {
+            assert_eq!(
+                a.get_my_receiver_window_credit(),
+                window / 2,
+                "half the chunk count used must advertise half the window"
+            );
+        }
+        a.handle_data(&partial(tsn))?;
+    }
+    assert_eq!(a.peer_last_tsn, cap);
+    assert!(receive_capacity_bytes_held(&a) < window as usize);
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (cap, 0, vec![]),
+        "a full chunk count must close the advertised window"
+    );
+
+    // The buffer is full, so the next chunk is dropped and the peer is told.
+    a.ack_state = AckState::Idle;
+    receive_capacity_datagram(&mut a, partial(cap + 1))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, cap, "a full chunk count drops new DATA");
+    assert_eq!(
+        a.ack_state,
+        AckState::Immediate,
+        "RFC 9260 section 6.2: a dropped chunk MUST be answered with a SACK \
+         right away"
+    );
+
+    // A read makes room, and the same chunk is then accepted.
+    assert!(a.stream(1000)?.read()?.is_some());
+    assert!(a.get_my_receiver_window_credit() > 0);
+    receive_capacity_datagram(&mut a, partial(cap + 1))?;
+    assert_eq!(a.peer_last_tsn, cap + 1);
+
+    // Full again with nothing readable, so the association ends.
+    assert!(a.is_closed());
+    assert!(core::iter::from_fn(|| a.poll()).any(|event| matches!(
+        event,
+        Event::AssociationLost {
+            reason: AssociationError::ReceiveBufferExhausted
+        }
+    )));
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_next_tsn_evicts_the_highest_tsn_held() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // TSN 1 is lost. TSN 2..=33 are ordered messages that wait behind it,
+    // and they fill the buffer.
+    for tsn in 2..=33 {
+        receive_capacity_datagram(&mut a, receive_capacity_ordered(tsn, GAP_CHUNK))?;
+    }
+    assert!(a.stream(1)?.read()?.is_none());
+    assert_eq!(receive_capacity_sack(&mut a)?, (0, 0, vec![(2, 33)]));
+
+    // TSN 1 arrives. Nothing can be read, so TSN 33 is given up for it.
+    a.ack_state = AckState::Idle;
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(1, GAP_CHUNK))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, 32);
+    assert_eq!(
+        receive_capacity_bytes_held(&a),
+        GAP_WINDOW as usize,
+        "the chunk takes no more room than was freed for it"
+    );
+    assert_eq!(
+        a.ack_state,
+        AckState::Immediate,
+        "RFC 9260 section 6.2: a dropped chunk MUST be answered with a SACK \
+         right away"
+    );
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (32, 0, vec![]),
+        "RFC 9260 section 6.2: a dropped chunk MUST NOT appear in the SACK"
+    );
+
+    // The application can read again, and TSN 33 is accepted when the peer
+    // sends it again.
+    for _ in 1..=32 {
+        assert!(a.stream(1)?.read()?.is_some());
+    }
+    assert!(a.stream(1)?.read()?.is_none());
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(33, GAP_CHUNK))?;
+    assert_eq!(a.peer_last_tsn, 33);
+    assert!(a.stream(1)?.read()?.is_some());
+    Ok(())
+}
+
+/// A complete ordered message on stream 1. TSN n carries SSN n - 1.
+fn receive_capacity_ordered(tsn: u32, size: usize) -> ChunkPayloadData {
+    ChunkPayloadData {
+        stream_sequence_number: (tsn - 1) as u16,
+        user_data: Bytes::from(vec![0; size]),
+        ..receive_capacity_fragment(tsn, true, true)
+    }
+}
+
+#[test]
+fn test_receive_capacity_sender_retransmits_evicted_gap_ack() -> Result<()> {
+    let now = Instant::now();
+    let mut sender = association_with_inflight_data(0, now);
+    let mut receiver = receive_capacity_gap_association();
+    receiver.max_receive_buffer_size = 14; // Two seven-byte messages.
+    let first = sender.outbound_queue.get(1).expect("TSN 1").clone();
+    for tsn in [2, 3] {
+        let data = sender.outbound_queue.get(tsn).expect("in flight").clone();
+        receive_capacity_datagram(&mut receiver, data)?;
+    }
+    let sack = receiver.create_selective_ack_chunk();
+    assert_eq!(sack.gap_ack_blocks[0].end, 3);
+    sender.handle_sack(&sack, now)?;
+
+    // Filling the gap evicts TSN 3, which the first SACK had reported.
+    receive_capacity_datagram(&mut receiver, first)?;
+    let sack = receiver.create_selective_ack_chunk();
+    assert_eq!(sack.cumulative_tsn_ack, 2);
+    assert!(sack.gap_ack_blocks.is_empty());
+    sender.handle_sack(&sack, now)?;
+
+    // Reopen the receive window and let the retransmission timer fire.
+    assert!(receiver.stream(1)?.read()?.is_some());
+    sender.handle_sack(&receiver.create_selective_ack_chunk(), now)?;
+    let deadline = sender.timers.get(Timer::T3RTX).expect("TSN 3 pending");
+    sender.handle_timeout(deadline);
+    let packets = sender.get_data_packets_to_retransmit(deadline);
+    assert_eq!(packets.len(), 1);
+    assert_retransmitted_packet(&packets[0], &[3]);
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_eviction_frees_at_least_what_it_admits() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // TSN 1 is lost. The buffer fills with 31 large messages, then four small
+    // ones at the highest TSNs.
+    for tsn in 2..=32 {
+        receive_capacity_datagram(&mut a, receive_capacity_ordered(tsn, GAP_CHUNK))?;
+    }
+    for tsn in 33..=36 {
+        receive_capacity_datagram(&mut a, receive_capacity_ordered(tsn, GAP_CHUNK / 4))?;
+    }
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+    assert_eq!(receive_capacity_bytes_held(&a), GAP_WINDOW as usize);
+
+    // TSN 1 is a large message, so all four small ones are given up for it.
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(1, GAP_CHUNK))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, 32);
+    assert_eq!(receive_capacity_bytes_held(&a), GAP_WINDOW as usize);
+    assert_eq!(receive_capacity_sack(&mut a)?, (32, 0, vec![]));
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_eviction_skips_data_already_read() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // TSN 34 and 35 are messages on another stream. The application reads
+    // them at once, so only their TSNs are remembered.
+    for tsn in 34..=35 {
+        let mut chunk = receive_capacity_fragment(tsn, true, true);
+        chunk.stream_identifier = 2;
+        chunk.unordered = true;
+        receive_capacity_datagram(&mut a, chunk)?;
+        assert!(a.stream(2)?.read()?.is_some());
+    }
+    // TSN 1 is lost. TSN 2..=33 wait behind it and fill the buffer.
+    for tsn in 2..=33 {
+        receive_capacity_datagram(&mut a, receive_capacity_ordered(tsn, GAP_CHUNK))?;
+    }
+    assert_eq!(receive_capacity_sack(&mut a)?, (0, 0, vec![(2, 35)]));
+
+    // TSN 34 and 35 cannot be given up, the application has them. TSN 33 is
+    // the highest one still held.
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(1, GAP_CHUNK))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, 32);
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (32, 0, vec![(2, 3)]),
+        "data the application already read stays acknowledged"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_stuck_buffer_waits_for_the_next_tsn() -> Result<()> {
+    let mut a = receive_capacity_gap_association();
+    // TSN 1 and 3 are lost. The other messages wait behind TSN 1 and fill
+    // the buffer.
+    for tsn in (2..=34).filter(|tsn| *tsn != 3) {
+        receive_capacity_datagram(&mut a, receive_capacity_ordered(tsn, GAP_CHUNK))?;
+    }
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+
+    // TSN 3 is not the next TSN, so nothing is given up for it. The
+    // association stays open, because TSN 1 can still make room.
+    a.ack_state = AckState::Idle;
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(3, GAP_CHUNK))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.ack_state, AckState::Immediate);
+    assert_eq!(
+        receive_capacity_sack(&mut a)?,
+        (0, 0, vec![(2, 2), (4, 34)])
+    );
+
+    // TSN 1 is the next TSN. TSN 34 is given up for it.
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(1, GAP_CHUNK))?;
+    assert_eq!(receive_capacity_sack(&mut a)?, (2, 0, vec![(2, 31)]));
+
+    // Two messages can be read now, so TSN 3 waits for a read like any other
+    // chunk at a full buffer.
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(3, GAP_CHUNK))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, 2);
+    assert!(a.stream(1)?.read()?.is_some());
+    receive_capacity_datagram(&mut a, receive_capacity_ordered(3, GAP_CHUNK))?;
+    assert_eq!(a.peer_last_tsn, 33);
+    assert_eq!(receive_capacity_bytes_held(&a), GAP_WINDOW as usize);
+    Ok(())
+}
+
+#[test]
+fn test_receive_capacity_next_tsn_evicts_at_the_chunk_cap() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 0;
+    let fragment = |tsn: u32, first: bool, last: bool| ChunkPayloadData {
+        stream_identifier: 1000,
+        user_data: Bytes::from_static(b"x"),
+        ..receive_capacity_fragment(tsn, first, last)
+    };
+
+    // TSN 1 and 2 start a message, and TSN 3, its last fragment, is lost.
+    a.handle_data(&fragment(1, true, false))?;
+    a.handle_data(&fragment(2, false, false))?;
+    // One-byte chunks that start messages which never complete, spread over
+    // streams, up to the chunk cap.
+    let cap = MAX_RECEIVE_CHUNKS as u32;
+    for tsn in 4..=cap + 1 {
+        a.handle_data(&ChunkPayloadData {
+            tsn,
+            stream_identifier: (tsn % 256) as u16,
+            beginning_fragment: true,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        })?;
+    }
+    let held = chunks_in_reassembly_queues;
+    assert_eq!(held(&a), MAX_RECEIVE_CHUNKS);
+    assert_eq!(a.get_my_receiver_window_credit(), 0);
+    assert_eq!(a.peer_last_tsn, 2);
+
+    // TSN 3 arrives. One chunk is given up for it, so the count stays at the
+    // cap, and the message it completes can be read.
+    receive_capacity_datagram(&mut a, fragment(3, false, true))?;
+    assert!(!a.is_closed());
+    assert_eq!(a.peer_last_tsn, cap);
+    assert_eq!(held(&a), MAX_RECEIVE_CHUNKS);
+    assert_eq!(receive_capacity_sack(&mut a)?, (cap, 0, vec![]));
+    assert!(a.stream(1000)?.read()?.is_some());
+    Ok(())
+}
+
+/// The DATA chunks in the reassembly queues of all streams, one by one.
+fn chunks_in_reassembly_queues(a: &Association) -> usize {
+    let held = |s: &StreamState| {
+        let queue = &s.reassembly_queue;
+        let sets = queue.ordered.iter().chain(&queue.unordered);
+        let sets = sets.chain(&queue.unordered_chunks);
+        sets.map(|set| set.chunks.len()).sum::<usize>()
+    };
+    a.streams.values().map(held).sum()
 }
 
 #[test]
@@ -6583,6 +7381,11 @@ fn test_receive_credit_follows_the_reassembly_queues() {
                 held,
                 "seed {seed} step {step}"
             );
+            assert_eq!(
+                a.reassembly_chunks.load(Ordering::Relaxed),
+                chunks_in_reassembly_queues(&a),
+                "seed {seed} step {step}"
+            );
             // Not after every step, so that the stream it remembers as
             // readable is often one that has been read or reset since.
             if below(3) == 0 {
@@ -6619,9 +7422,14 @@ fn test_receive_credit_follows_the_reassembly_queues() {
             }
         }
 
-        // Streams that go away give their bytes back.
+        // Streams that go away give their bytes and their chunks back.
         a.streams.clear();
         assert_eq!(a.reassembly_bytes.load(Ordering::Relaxed), 0, "seed {seed}");
+        assert_eq!(
+            a.reassembly_chunks.load(Ordering::Relaxed),
+            0,
+            "seed {seed}"
+        );
     }
 }
 

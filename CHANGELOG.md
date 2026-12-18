@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Bound receive buffering across TSN gaps and retransmit evicted DATA #87
   * Prevent panics when inserting received DATA into reassembly queues #90
   * Abort the association on DATA chunks without user data #88
   * Reduce DATA reassembly work and enforce negotiated inbound stream limits #91

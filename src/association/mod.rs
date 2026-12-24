@@ -9,13 +9,14 @@ use crate::chunk::chunk_cookie_ack::ChunkCookieAck;
 use crate::chunk::chunk_cookie_echo::ChunkCookieEcho;
 use crate::chunk::chunk_error::ChunkError;
 use crate::chunk::chunk_forward_tsn::{ChunkForwardTsn, ChunkForwardTsnStream};
+use crate::chunk::chunk_header::CHUNK_HEADER_SIZE;
 use crate::chunk::chunk_heartbeat::ChunkHeartbeat;
 use crate::chunk::chunk_heartbeat_ack::ChunkHeartbeatAck;
 use crate::chunk::chunk_i_forward_tsn::ChunkIForwardTsn;
 use crate::chunk::chunk_init::{ChunkInit, ChunkInitAck};
 use crate::chunk::chunk_payload_data::{ChunkPayloadData, PayloadProtocolIdentifier};
 use crate::chunk::chunk_reconfig::ChunkReconfig;
-use crate::chunk::chunk_selective_ack::ChunkSelectiveAck;
+use crate::chunk::chunk_selective_ack::{ChunkSelectiveAck, SELECTIVE_ACK_HEADER_SIZE};
 use crate::chunk::chunk_shutdown::ChunkShutdown;
 use crate::chunk::chunk_shutdown_ack::ChunkShutdownAck;
 use crate::chunk::chunk_shutdown_complete::ChunkShutdownComplete;
@@ -4359,12 +4360,29 @@ impl Association {
         }
     }
 
+    /// How many Gap Ack Blocks and duplicate TSNs, four bytes each, one SACK
+    /// can carry within the path MTU and the 16-bit chunk length.
+    fn sack_report_capacity(&self) -> usize {
+        let chunk_size = self.mtu.saturating_sub(COMMON_HEADER_SIZE) as usize;
+        chunk_size
+            .min(u16::MAX as usize)
+            .saturating_sub(CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE)
+            / 4
+    }
+
     fn create_selective_ack_chunk(&mut self) -> ChunkSelectiveAck {
+        // RFC 9260 section 6.2: report as many blocks as fit within the PMTU.
+        // Section 6.7 gives the lowest TSNs priority when not all of them fit.
+        let capacity = self.sack_report_capacity();
+        let mut gap_ack_blocks = self.payload_queue.get_gap_ack_blocks(self.peer_last_tsn);
+        gap_ack_blocks.truncate(capacity);
+        let mut duplicate_tsn = self.payload_queue.pop_duplicates();
+        duplicate_tsn.truncate(capacity - gap_ack_blocks.len());
         ChunkSelectiveAck {
             cumulative_tsn_ack: self.peer_last_tsn,
             advertised_receiver_window_credit: self.get_my_receiver_window_credit(),
-            gap_ack_blocks: self.payload_queue.get_gap_ack_blocks(self.peer_last_tsn),
-            duplicate_tsn: self.payload_queue.pop_duplicates(),
+            gap_ack_blocks,
+            duplicate_tsn,
         }
     }
 

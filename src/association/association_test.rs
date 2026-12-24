@@ -3664,6 +3664,7 @@ fn test_gap_sack_wraps_tsn() -> Result<()> {
         let mut sender = association_with_inflight_data(cumulative_tsn, now);
         let mut receiver = Association {
             peer_last_tsn: cumulative_tsn,
+            mtu: 1400,
             ..Default::default()
         };
         for offset in [2, 3] {
@@ -9033,4 +9034,40 @@ fn test_held_generations_that_merge_into_too_much_take_no_more() {
         .unwrap();
     held.assert_consistent(5);
     assert_eq!((held.len(), held.n_bytes), (5, 9));
+}
+
+/// An established association that has nothing to send.
+fn quiet_receiver() -> Association {
+    let mut a = create_association(TransportConfig::default());
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 0;
+    a.control_queue.clear(); // the INIT
+    a
+}
+
+#[test]
+fn test_sack_reports_the_lowest_gaps_that_fit_in_one_packet() -> Result<()> {
+    let mut a = quiet_receiver();
+    let capacity = (a.mtu as usize - 12 - 16) / 4;
+
+    // Every second TSN is lost, for more gaps than one packet can report.
+    for block in 1..=capacity as u32 + 10 {
+        receive_capacity_datagram(&mut a, one_byte_fragment(2 * block, 1, 0))?;
+    }
+    // Gap Ack Blocks leave no room for a duplicate report.
+    assert!(!a.payload_queue.push(one_byte_fragment(2, 1, 0), 0));
+
+    let packets = a.gather_outbound(Instant::now()).0;
+    assert_eq!(packets.len(), 1);
+    assert!(packets[0].len() <= a.mtu as usize);
+    let packet = Packet::unmarshal(&packets[0])?;
+    let sack = packet.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkSelectiveAck>()
+        .unwrap();
+    assert_eq!(sack.gap_ack_blocks.len(), capacity);
+    assert_eq!(sack.gap_ack_blocks[0].start, 2);
+    assert_eq!(sack.gap_ack_blocks[capacity - 1].end, 2 * capacity as u16);
+    assert!(sack.duplicate_tsn.is_empty());
+    Ok(())
 }

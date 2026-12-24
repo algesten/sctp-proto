@@ -4145,15 +4145,17 @@ impl Association {
                     continue;
                 }
 
-                let c = self.outbound_queue.get_mut(tsn).unwrap();
-                if i == 0 && self.rwnd < c.user_data.len() as u32 {
+                let len = self.outbound_queue.get(tsn).unwrap().user_data.len();
+                if self.rwnd < len as u32
+                    && self.outbound_queue.earliest_outstanding_tsn() == Some(tsn)
+                {
                     // Send it as a zero window probe
                     done = true;
-                } else if bytes_to_send + c.user_data.len() > awnd as usize {
+                } else if bytes_to_send + len > awnd as usize {
                     break;
                 }
 
-                bytes_to_send += c.user_data.len();
+                bytes_to_send += len;
             } else {
                 // Every chunk in flight was visited: the ones still marked
                 // are in `chunks`, unmarked below.
@@ -4234,7 +4236,7 @@ impl Association {
             }
 
             // the data sender can always have one DATA chunk in flight to the receiver
-            if chunks.is_empty() && self.outbound_queue.inflight_len() == 0 {
+            if chunks.is_empty() && self.outbound_queue.earliest_outstanding_tsn().is_none() {
                 // Send zero window probe
                 if let Some(chunk) = self.send_next_data_chunk(now) {
                     chunks.push(chunk);

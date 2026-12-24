@@ -9071,3 +9071,62 @@ fn quiet_receiver() -> Association {
     a.control_queue.clear(); // the INIT
     a
 }
+
+/// The first chunk in flight needs no retransmission here: a Gap Ack Block reports it. The
+/// second one has to leave as the zero window probe then, or nothing ever leaves again.
+#[test]
+fn test_t3_probes_a_closed_window_behind_an_acknowledged_chunk() -> Result<()> {
+    let now = Instant::now();
+    let mut a = association_with_inflight_data(9, now);
+    a.max_payload_size = 1200;
+    a.timers.start(Timer::T3RTX, now, 1000);
+    let sack = ChunkSelectiveAck {
+        cumulative_tsn_ack: 9,
+        advertised_receiver_window_credit: 0,
+        gap_ack_blocks: vec![crate::chunk::chunk_selective_ack::GapAckBlock { start: 1, end: 1 }],
+        duplicate_tsn: vec![],
+    };
+    a.handle_sack(&sack, now)?;
+
+    for _ in 0..3 {
+        let t3 = a.timers.get(Timer::T3RTX).expect("T3-rtx");
+        a.handle_timeout(t3);
+        let packets = a.get_data_packets_to_retransmit(t3);
+        assert_eq!(packets.len(), 1);
+        assert_retransmitted_packet(&packets[0], &[11]);
+        assert!(a.get_data_packets_to_retransmit(t3).is_empty());
+    }
+    Ok(())
+}
+
+/// All DATA in flight arrived, though the cumulative TSN stays behind. There is nothing to
+/// send again, so new DATA has to leave as the zero window probe.
+#[test]
+fn test_new_data_probes_a_closed_window_when_nothing_is_outstanding() -> Result<()> {
+    let now = Instant::now();
+    let mut a = association_with_inflight_data(9, now);
+    a.max_payload_size = 1200;
+    a.max_send_message_size = 1200;
+    a.cwnd = 14_000;
+    a.create_stream(1, false, PayloadProtocolIdentifier::Binary);
+    for _ in 0..2 {
+        a.stream(1)?.write(b"payload")?;
+    }
+    let mut sack = ChunkSelectiveAck {
+        cumulative_tsn_ack: 9,
+        advertised_receiver_window_credit: 0,
+        gap_ack_blocks: vec![crate::chunk::chunk_selective_ack::GapAckBlock { start: 1, end: 3 }],
+        duplicate_tsn: vec![],
+    };
+
+    // One probe at a time.
+    for (tsn, last_received) in [(13, 3), (14, 4)] {
+        sack.gap_ack_blocks[0].end = last_received;
+        a.handle_sack(&sack, now)?;
+        let packets = a.gather_outbound(now).0;
+        assert_eq!(packets.len(), 1);
+        assert_retransmitted_packet(&Packet::unmarshal(&packets[0])?, &[tsn]);
+        assert!(a.gather_outbound(now).0.is_empty());
+    }
+    Ok(())
+}

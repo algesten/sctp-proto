@@ -2435,34 +2435,38 @@ impl Association {
         if d.user_data.is_empty() {
             return self.handle_data_without_user_data(d.tsn);
         }
+        if !self.payload_queue.can_push(d, self.peer_last_tsn) {
+            // RFC 9260 section 6.2: a duplicate MUST get a SACK right away,
+            // and its TSN SHOULD be reported in it.
+            let capacity = self.sack_report_capacity();
+            self.payload_queue.record_duplicate(d.tsn, capacity);
+            return self.handle_peer_last_tsn_and_acknowledgement(true);
+        }
         if d.stream_identifier >= self.my_max_num_inbound_streams {
             return self.handle_data_on_invalid_stream(d);
         }
 
-        let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
         let mut stream_handle_data = false;
         let mut defer_stream_data = false;
         let mut dropped = false;
-        if can_push && self.data_is_above_pending_reset(d) {
+        if self.data_is_above_pending_reset(d) {
             if self.admit_data(d) {
                 defer_stream_data = true;
             } else {
                 dropped = true;
             }
-        } else if can_push {
-            if self.get_or_create_stream(d.stream_identifier).is_some() {
-                if self.admit_data(d) {
-                    // Pass the new chunk to stream level as soon as it arrives
-                    stream_handle_data = true;
-                } else {
-                    dropped = true;
-                }
+        } else if self.get_or_create_stream(d.stream_identifier).is_some() {
+            if self.admit_data(d) {
+                // Pass the new chunk to stream level as soon as it arrives
+                stream_handle_data = true;
             } else {
-                // silently discard the data. (sender will retry on T3-rtx timeout)
-                // see pion/sctp#30
-                debug!("[{}] discard {}", self.side, d.stream_sequence_number);
-                return Ok(vec![]);
+                dropped = true;
             }
+        } else {
+            // silently discard the data. (sender will retry on T3-rtx timeout)
+            // see pion/sctp#30
+            debug!("[{}] discard {}", self.side, d.stream_sequence_number);
+            return Ok(vec![]);
         }
 
         // In a stuck buffer only the next chunk in order can change anything.

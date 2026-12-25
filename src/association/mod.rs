@@ -4360,16 +4360,6 @@ impl Association {
         }
     }
 
-    /// How many Gap Ack Blocks and duplicate TSNs, four bytes each, one SACK
-    /// can carry within the path MTU and the 16-bit chunk length.
-    fn sack_report_capacity(&self) -> usize {
-        let chunk_size = self.mtu.saturating_sub(COMMON_HEADER_SIZE) as usize;
-        chunk_size
-            .min(u16::MAX as usize)
-            .saturating_sub(CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE)
-            / 4
-    }
-
     fn create_selective_ack_chunk(&mut self) -> ChunkSelectiveAck {
         // RFC 9260 section 6.2: report as many blocks as fit within the PMTU.
         // Section 6.7 gives the lowest TSNs priority when not all of them fit.
@@ -4384,6 +4374,16 @@ impl Association {
             gap_ack_blocks,
             duplicate_tsn,
         }
+    }
+
+    /// How many Gap Ack Blocks and duplicate TSNs, four bytes each, one SACK
+    /// can carry within the path MTU and the 16-bit chunk length.
+    fn sack_report_capacity(&self) -> usize {
+        let chunk_size = self.mtu.saturating_sub(COMMON_HEADER_SIZE) as usize;
+        chunk_size
+            .min(u16::MAX as usize)
+            .saturating_sub(CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE)
+            / 4
     }
 
     /// create_forward_tsn generates ForwardTSN chunk.

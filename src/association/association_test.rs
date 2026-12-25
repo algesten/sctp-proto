@@ -9036,15 +9036,6 @@ fn test_held_generations_that_merge_into_too_much_take_no_more() {
     assert_eq!((held.len(), held.n_bytes), (5, 9));
 }
 
-/// An established association that has nothing to send.
-fn quiet_receiver() -> Association {
-    let mut a = create_association(TransportConfig::default());
-    a.set_state(AssociationState::Established);
-    a.peer_last_tsn = 0;
-    a.control_queue.clear(); // the INIT
-    a
-}
-
 #[test]
 fn test_sack_reports_the_lowest_gaps_that_fit_in_one_packet() -> Result<()> {
     let mut a = quiet_receiver();
@@ -9070,4 +9061,13 @@ fn test_sack_reports_the_lowest_gaps_that_fit_in_one_packet() -> Result<()> {
     assert_eq!(sack.gap_ack_blocks[capacity - 1].end, 2 * capacity as u16);
     assert!(sack.duplicate_tsn.is_empty());
     Ok(())
+}
+
+/// An established association that has nothing to send.
+fn quiet_receiver() -> Association {
+    let mut a = create_association(TransportConfig::default());
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 0;
+    a.control_queue.clear(); // the INIT
+    a
 }

@@ -471,13 +471,9 @@ impl SimPeer {
 
     pub fn drain_events(&mut self) {
         if let (Some(ch), Some(a)) = (self.handle, self.assoc.as_mut()) {
-            // Note: `shutdown()` emits `EndpointEvent::Drained` eagerly on main;
-            // keep routing active in `Endpoint` until the association finishes closing.
-            if a.is_closed() {
-                while let Some(ee) = a.poll_endpoint_event() {
-                    if let Some(ae) = self.ep.handle_event(ch, ee) {
-                        a.handle_event(ae);
-                    }
+            while let Some(ee) = a.poll_endpoint_event() {
+                if let Some(ae) = self.ep.handle_event(ch, ee) {
+                    a.handle_event(ae);
                 }
             }
             while let Some(ev) = a.poll() {

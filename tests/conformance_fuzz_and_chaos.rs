@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::*;
-use sctp_proto::{
-    EndpointConfig, PayloadProtocolIdentifier, ReliabilityType, StreamEvent, TransportConfig,
-};
+use sctp_proto::EndpointConfig;
+use sctp_proto::PayloadProtocolIdentifier;
+use sctp_proto::ReliabilityType;
+use sctp_proto::StreamEvent;
+use sctp_proto::TransportConfig;
 
 fn make_payload(tag: u32, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len.max(4)];

@@ -6,11 +6,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use sctp_proto::{
-    Association, AssociationHandle, ClientConfig, DatagramEvent, Endpoint, EndpointConfig, Event,
-    Payload, PayloadProtocolIdentifier, ServerConfig, StreamEvent, TransportConfig,
-    generate_snap_token,
-};
+use sctp_proto::Association;
+use sctp_proto::AssociationHandle;
+use sctp_proto::ClientConfig;
+use sctp_proto::DatagramEvent;
+use sctp_proto::Endpoint;
+use sctp_proto::EndpointConfig;
+use sctp_proto::Event;
+use sctp_proto::Payload;
+use sctp_proto::PayloadProtocolIdentifier;
+use sctp_proto::ServerConfig;
+use sctp_proto::StreamEvent;
+use sctp_proto::TransportConfig;
+use sctp_proto::generate_snap_token;
 
 // Standard SCTP chunk type constants (RFC 9260 / RFC 3758 / RFC 6525).
 pub const CT_DATA: u8 = 0;

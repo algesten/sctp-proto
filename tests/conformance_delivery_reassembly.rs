@@ -2,10 +2,13 @@ mod common;
 
 use bytes::Bytes;
 use common::*;
-use sctp_proto::{
-    EndpointConfig, Error, Event, PayloadProtocolIdentifier, ReliabilityType, StreamEvent,
-    TransportConfig,
-};
+use sctp_proto::EndpointConfig;
+use sctp_proto::Error;
+use sctp_proto::Event;
+use sctp_proto::PayloadProtocolIdentifier;
+use sctp_proto::ReliabilityType;
+use sctp_proto::StreamEvent;
+use sctp_proto::TransportConfig;
 
 fn next_permutation(a: &mut [usize]) -> bool {
     if a.len() < 2 {

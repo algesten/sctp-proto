@@ -6,10 +6,19 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use common::*;
-use sctp_proto::{
-    AssociationError, ClientConfig, DatagramEvent, Endpoint, EndpointConfig, EndpointEvent, Error,
-    Event, Payload, PayloadProtocolIdentifier, ReliabilityType, ServerConfig, TransportConfig,
-};
+use sctp_proto::AssociationError;
+use sctp_proto::ClientConfig;
+use sctp_proto::DatagramEvent;
+use sctp_proto::Endpoint;
+use sctp_proto::EndpointConfig;
+use sctp_proto::EndpointEvent;
+use sctp_proto::Error;
+use sctp_proto::Event;
+use sctp_proto::Payload;
+use sctp_proto::PayloadProtocolIdentifier;
+use sctp_proto::ReliabilityType;
+use sctp_proto::ServerConfig;
+use sctp_proto::TransportConfig;
 
 /// Build a valid SNAP INIT chunk with caller-chosen `initiate_tag`, `initial_tsn`,
 /// stream limits, and `a_rwnd` (including Forward-TSN supported extension).

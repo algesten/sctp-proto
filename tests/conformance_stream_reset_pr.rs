@@ -3,10 +3,13 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use sctp_proto::{
-    EndpointConfig, Error, Event, PayloadProtocolIdentifier, ReliabilityType, StreamEvent,
-    TransportConfig,
-};
+use sctp_proto::EndpointConfig;
+use sctp_proto::Error;
+use sctp_proto::Event;
+use sctp_proto::PayloadProtocolIdentifier;
+use sctp_proto::ReliabilityType;
+use sctp_proto::StreamEvent;
+use sctp_proto::TransportConfig;
 
 #[test]
 fn stream_reset_local_close_reuses_id_with_fresh_generation_and_ssn_zero() {

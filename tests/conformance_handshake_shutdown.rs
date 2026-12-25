@@ -6,10 +6,19 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::*;
-use sctp_proto::{
-    AssociationError, ClientConfig, ConnectError, DatagramEvent, Endpoint, EndpointConfig,
-    EndpointEvent, Error, Event, Payload, PayloadProtocolIdentifier, ServerConfig, TransportConfig,
-};
+use sctp_proto::AssociationError;
+use sctp_proto::ClientConfig;
+use sctp_proto::ConnectError;
+use sctp_proto::DatagramEvent;
+use sctp_proto::Endpoint;
+use sctp_proto::EndpointConfig;
+use sctp_proto::EndpointEvent;
+use sctp_proto::Error;
+use sctp_proto::Event;
+use sctp_proto::Payload;
+use sctp_proto::PayloadProtocolIdentifier;
+use sctp_proto::ServerConfig;
+use sctp_proto::TransportConfig;
 
 #[test]
 fn four_way_handshake_exchanges_init_init_ack_cookie_echo_cookie_ack() {

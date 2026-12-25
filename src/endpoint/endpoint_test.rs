@@ -1606,6 +1606,110 @@ fn test_assoc_congestion_control_congestion_avoidance() -> Result<()> {
 }
 
 #[test]
+fn test_fast_retransmit_respects_mtu_with_chunk_padding() -> Result<()> {
+    // With max_payload_size(500), MTU = 528 (12B common header + 516B payload budget).
+    // Case 1 (241B): padded chunk size is 16 + 244 = 260B -> 12 + 260 + 260 = 532 > 528,
+    //   so only 1 chunk may fit in the fast-retransmit packet (272B <= 528B).
+    // Case 2 (240B): padded chunk size is 16 + 240 = 256B -> 12 + 256 + 256 = 524 <= 528,
+    //   so both chunks bundle into 1 fast-retransmit packet (524B <= 528B).
+    for (payload_len, expected_rtx_chunks) in [(241usize, 1usize), (240usize, 2usize)] {
+        let mut ep_cfg = EndpointConfig::default();
+        ep_cfg.max_payload_size(500);
+        let ep_cfg = Arc::new(ep_cfg);
+        let tc = Arc::new(TransportConfig::default().with_rto_initial_ms(3000));
+        let sc = ServerConfig {
+            transport: Arc::clone(&tc),
+            ..Default::default()
+        };
+        let mut pair = Pair::new(ep_cfg, sc);
+        let cc = ClientConfig {
+            transport: tc,
+            ..Default::default()
+        };
+        let (client_ch, server_ch) = pair.connect_with(cc);
+        establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+        pair.client_conn_mut(client_ch)
+            .open_stream(0, PayloadProtocolIdentifier::Binary)?;
+
+        // Emit 5 separate packets so packets 0 and 1 can be dropped cleanly.
+        let mut pkts = Vec::new();
+        for i in 0..5u8 {
+            pair.client_conn_mut(client_ch)
+                .stream(0)?
+                .write(&vec![i; payload_len])?;
+            let now = pair.time;
+            let tx = pair
+                .client_conn_mut(client_ch)
+                .poll_transmit(now)
+                .expect("DATA transmit");
+            let Payload::RawEncode(raws) = tx.payload else {
+                panic!("expected RawEncode");
+            };
+            assert_eq!(raws.len(), 1);
+            pkts.push(raws[0].clone());
+        }
+
+        // Drop packets 0 and 1; deliver 2, 3, 4 one by one -> 3 gap SACKs trigger fast RTX.
+        for pkt in &pkts[2..] {
+            pair.server
+                .inbound
+                .push_back((pair.time, None, pkt.clone()));
+            pair.drive_server();
+            for tx in pair.server.outbound.drain(..) {
+                if let Payload::RawEncode(raws) = tx.payload {
+                    for raw in raws {
+                        pair.client.inbound.push_back((pair.time, None, raw));
+                    }
+                }
+            }
+            // Deliver SACK to client without calling poll_transmit yet on 3rd SACK.
+            while let Some((_, _, sack)) = pair.client.inbound.pop_front() {
+                let Some((_, DatagramEvent::AssociationEvent(ae))) =
+                    pair.client
+                        .endpoint
+                        .handle(pair.time, pair.server.addr, None, None, sack)
+                else {
+                    panic!("expected AssociationEvent");
+                };
+                pair.client_conn_mut(client_ch).handle_event(ae);
+            }
+        }
+
+        let now = pair.time;
+        let tx = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now)
+            .expect("fast retransmit packet");
+        let Payload::RawEncode(rtx_pkts) = tx.payload else {
+            panic!("expected RawEncode");
+        };
+        assert_eq!(rtx_pkts.len(), 1);
+        assert!(
+            rtx_pkts[0].len() <= 528,
+            "fast-retransmit packet exceeded MTU 528 for payload_len={payload_len}: {} bytes",
+            rtx_pkts[0].len()
+        );
+        let decoded = Packet::unmarshal(&rtx_pkts[0])?;
+        assert_eq!(decoded.chunks.len(), expected_rtx_chunks);
+
+        // Deliver fast-retransmit and drive recovery so all 5 messages arrive intact.
+        pair.server
+            .inbound
+            .push_back((pair.time, None, rtx_pkts[0].clone()));
+        pair.drive();
+        let mut s = pair.server_conn_mut(server_ch).stream(0)?;
+        for i in 0..5u8 {
+            let chunks = s.read_sctp()?.expect("missing recovered message");
+            let mut buf = vec![0u8; chunks.len()];
+            chunks.read(&mut buf)?;
+            assert_eq!(buf, vec![i; payload_len]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_assoc_congestion_control_slow_reader() -> Result<()> {
     //let _guard = subscribe();
 

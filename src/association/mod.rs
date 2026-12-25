@@ -3951,7 +3951,9 @@ impl Association {
                     }
 
                     let c = self.outbound_queue.get_mut(tsn).unwrap();
-                    let data_chunk_size = DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
+                    let len = c.user_data.len();
+                    let data_chunk_size =
+                        DATA_CHUNK_HEADER_SIZE + (len + get_padding_size(len)) as u32;
                     if self.mtu < fast_retrans_size + data_chunk_size {
                         break;
                     }

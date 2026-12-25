@@ -223,7 +223,6 @@ pub struct Association {
     handshake_completed: bool,
     max_send_message_size: u32,
     max_receive_message_size: u32,
-    inflight_queue_length: usize,
     will_send_shutdown: bool,
     next_stream_generation: u64,
     bytes_received: usize,
@@ -355,7 +354,6 @@ impl Default for Association {
             handshake_completed: false,
             max_send_message_size: 0,
             max_receive_message_size: 0,
-            inflight_queue_length: 0,
             will_send_shutdown: false,
             next_stream_generation: 0,
             bytes_received: 0,
@@ -1007,14 +1005,12 @@ impl Association {
         // Attempt a graceful shutdown.
         self.set_state(AssociationState::ShutdownPending);
 
-        if self.inflight_queue_length == 0 {
-            // No more outstanding, send shutdown.
+        if self.outbound_queue.inflight_len() == 0 && self.outbound_queue.pending_len() == 0 {
+            // No more outstanding or queued data, send shutdown.
             self.will_send_shutdown = true;
             self.awake_write_loop();
             self.set_state(AssociationState::ShutdownSent);
         }
-
-        self.endpoint_events.push_back(EndpointEventInner::Drained);
 
         Ok(())
     }
@@ -1053,6 +1049,7 @@ impl Association {
             self.will_retransmit_reconfig = false;
 
             self.events.push_back(Event::AssociationLost { reason });
+            self.endpoint_events.push_back(EndpointEventInner::Drained);
 
             debug!("[{}] association closed", self.side);
             debug!(
@@ -3476,10 +3473,12 @@ impl Association {
             self.timers
                 .restart_if_stale(Timer::T3RTX, now, self.rto_mgr.get_rto());
         } else if state == AssociationState::ShutdownPending {
-            // No more outstanding, send shutdown.
             should_awake_write_loop = true;
-            self.will_send_shutdown = true;
-            self.set_state(AssociationState::ShutdownSent);
+            if self.outbound_queue.pending_len() == 0 {
+                // No more outstanding or queued data, send shutdown.
+                self.will_send_shutdown = true;
+                self.set_state(AssociationState::ShutdownSent);
+            }
         } else if state == AssociationState::ShutdownReceived {
             // No more outstanding, send shutdown ack.
             should_awake_write_loop = true;
@@ -3704,9 +3703,15 @@ impl Association {
                 raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
                 (raw_packets, true)
             }
-            AssociationState::ShutdownPending
-            | AssociationState::ShutdownSent
-            | AssociationState::ShutdownReceived => {
+            AssociationState::ShutdownPending => {
+                raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
+                raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
+                raw_packets = self.gather_outbound_pending_data_packets(raw_packets, now);
+                raw_packets = self.gather_outbound_sack_packets(raw_packets);
+                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
+                self.gather_outbound_shutdown_packets(raw_packets, now)
+            }
+            AssociationState::ShutdownSent | AssociationState::ShutdownReceived => {
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
                 raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
@@ -3807,7 +3812,7 @@ impl Association {
         raw_packets
     }
 
-    fn gather_outbound_data_and_reconfig_packets(
+    fn gather_outbound_pending_data_packets(
         &mut self,
         mut raw_packets: Vec<Bytes>,
         now: Instant,
@@ -3829,6 +3834,15 @@ impl Association {
                 }
             }
         }
+        raw_packets
+    }
+
+    fn gather_outbound_data_and_reconfig_packets(
+        &mut self,
+        mut raw_packets: Vec<Bytes>,
+        now: Instant,
+    ) -> Vec<Bytes> {
+        raw_packets = self.gather_outbound_pending_data_packets(raw_packets, now);
 
         if self.will_retransmit_reconfig {
             self.will_retransmit_reconfig = false;

@@ -1,6 +1,6 @@
 mod common;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,6 +24,7 @@ fn make_payload(tag: u32, len: usize) -> Vec<u8> {
 fn chaos_full_duplex_multistream_loss_reordering_and_duplication() {
     // Full-duplex bidirectional A <-> B over 8 streams (even = ordered, odd = unordered),
     // message sizes 4B..6KiB, under 10% loss + 20% reordering + 10% duplication.
+    let mut rng = seed_test_rng(0xDEAD_BEEF_1234_5678);
     let mut net = SimNet::handshake_with_configs(
         EndpointConfig::new(),
         EndpointConfig::new(),
@@ -51,7 +52,6 @@ fn chaos_full_duplex_multistream_loss_reordering_and_duplication() {
         }
     }
 
-    let mut rng = Rng::new(0xDEAD_BEEF_1234_5678);
     let mut expected_a_to_b: Vec<Vec<Vec<u8>>> = vec![Vec::new(); NUM_STREAMS as usize];
     let mut expected_b_to_a: Vec<Vec<Vec<u8>>> = vec![Vec::new(); NUM_STREAMS as usize];
     let mut got_at_b: Vec<Vec<Vec<u8>>> = vec![Vec::new(); NUM_STREAMS as usize];
@@ -389,13 +389,14 @@ fn chaos_stream_lifecycle_resets_and_mixed_reliability_under_loss() {
     let mut rng = Rng::new(0x7E57_9999);
 
     for generation in 0..4u32 {
+        let is_reliable = generation % 2 == 0;
         net.a
             .assoc_mut()
             .open_stream(10, PayloadProtocolIdentifier::Binary)
             .unwrap()
             .set_reliability_params(
-                generation % 2 == 1,
-                if generation % 2 == 0 {
+                !is_reliable,
+                if is_reliable {
                     ReliabilityType::Reliable
                 } else {
                     ReliabilityType::Rexmit
@@ -404,6 +405,8 @@ fn chaos_stream_lifecycle_resets_and_mixed_reliability_under_loss() {
             )
             .unwrap();
 
+        let mut expected_s10 = Vec::new();
+        let mut got_s10 = Vec::new();
         for k in 0..6u32 {
             let m0 = make_payload(generation * 100 + k, 200);
             net.a.assoc_mut().stream(0).unwrap().write(&m0).unwrap();
@@ -411,6 +414,7 @@ fn chaos_stream_lifecycle_resets_and_mixed_reliability_under_loss() {
 
             let m10 = make_payload(0x5000 + generation * 100 + k, 150);
             net.a.assoc_mut().stream(10).unwrap().write(&m10).unwrap();
+            expected_s10.push(m10);
         }
 
         // Pump under 12% loss
@@ -427,7 +431,7 @@ fn chaos_stream_lifecycle_resets_and_mixed_reliability_under_loss() {
                 }
             }
             got_s0.extend(net.b.read_all_messages(0).into_iter().map(|(d, _)| d));
-            let _ = net.b.read_all_messages(10);
+            got_s10.extend(net.b.read_all_messages(10).into_iter().map(|(d, _)| d));
             net.advance_by(Duration::from_millis(20));
         }
 
@@ -443,7 +447,7 @@ fn chaos_stream_lifecycle_resets_and_mixed_reliability_under_loss() {
                 let _ = net.advance_to_next_timeout();
             }
             got_s0.extend(net.b.read_all_messages(0).into_iter().map(|(d, _)| d));
-            let _ = net.b.read_all_messages(10);
+            got_s10.extend(net.b.read_all_messages(10).into_iter().map(|(d, _)| d));
             a_done |= net
                 .a
                 .has_stream_event(|e| matches!(e, StreamEvent::ResetComplete { id: 10 }));
@@ -458,6 +462,21 @@ fn chaos_stream_lifecycle_resets_and_mixed_reliability_under_loss() {
             a_done && b_done,
             "generation {generation} stream 10 reset failed"
         );
+        if is_reliable {
+            assert_eq!(
+                got_s10, expected_s10,
+                "reliable generation {generation} on stream 10 must deliver all 6 messages in order"
+            );
+        } else {
+            for msg in &got_s10 {
+                let tag = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]);
+                let gen_lo = 0x5000 + generation * 100;
+                assert!(
+                    (gen_lo..gen_lo + 6).contains(&tag),
+                    "stream 10 leaked cross-generation tag {tag:#x} in gen {generation}"
+                );
+            }
+        }
     }
 
     // Drain remaining stream 0 messages
@@ -473,31 +492,42 @@ fn chaos_stream_lifecycle_resets_and_mixed_reliability_under_loss() {
     );
 }
 
-#[test]
-fn wire_fuzz_1200_mutated_packets_with_valid_crc_never_panic() {
-    // Capture a corpus of genuine SCTP packets across chunk types, then apply 1,200+
-    // deterministic mutations with re-computed valid CRC32C checksums so mutations
-    // penetrate past the checksum gate into every chunk and parameter parser.
-    let mut net = SimNet::established();
+fn spawn_fuzz_receiver() -> (SimNet, u16, u16, u32, u32, Vec<u8>) {
+    let mut net = SimNet::established_snap(TransportConfig::default(), TransportConfig::default());
     net.a
         .assoc_mut()
         .open_stream(0, PayloadProtocolIdentifier::Binary)
         .unwrap()
         .write(b"corpus-data-payload-0123456789")
         .unwrap();
-    net.gather();
-    let sample_data = net.a_to_b.front().unwrap().clone();
+    let sample_data = net.a.poll_transmits(net.now).pop().unwrap();
     let (sp, dp, b_vtag, _) = parse_common_header(&sample_data);
+    let base_tsn = data_tsn(&parse_wire_chunks(&sample_data)[0].value);
+    net.b.receive(net.now, net.a.addr, sample_data.clone());
     net.drive_until_idle(16);
     let _ = net.b.read_all_messages(0);
+    (net, sp, dp, b_vtag, base_tsn, sample_data.to_vec())
+}
 
-    let corpus: Vec<Vec<u8>> = vec![
+fn build_fuzz_corpus(
+    sp: u16,
+    dp: u16,
+    b_vtag: u32,
+    base_tsn: u32,
+    sample_data: &[u8],
+) -> Vec<Vec<u8>> {
+    vec![
         sample_data.to_vec(),
         build_sctp_packet(
             sp,
             dp,
             b_vtag,
-            &[&build_sack_chunk(100, 65536, &[(2, 3), (5, 7)], &[99])],
+            &[&build_sack_chunk(
+                base_tsn,
+                65536,
+                &[(2, 3), (5, 7)],
+                &[base_tsn],
+            )],
         )
         .to_vec(),
         build_sctp_packet(sp, dp, b_vtag, &[&build_heartbeat_chunk(b"hb-fuzz")]).to_vec(),
@@ -505,10 +535,13 @@ fn wire_fuzz_1200_mutated_packets_with_valid_crc_never_panic() {
             sp,
             dp,
             b_vtag,
-            &[&build_forward_tsn_chunk(200, &[(0, 5), (1, 2)])],
+            &[&build_forward_tsn_chunk(
+                base_tsn.wrapping_add(4),
+                &[(0, 5), (1, 2)],
+            )],
         )
         .to_vec(),
-        // Unknown chunk types covering all 4 RFC 9260 §3.2 top-2-bit action classes (0x0F, 0x4F, 0x8F, 0xCF)
+        // Unknown chunk types covering all 4 RFC 9260 §3.2 top-2-bit action classes
         build_sctp_packet(sp, dp, b_vtag, &[&build_chunk(0x0F, 0, b"unknown0")]).to_vec(),
         build_sctp_packet(sp, dp, b_vtag, &[&build_chunk(0x4F, 0, b"unknown1")]).to_vec(),
         build_sctp_packet(sp, dp, b_vtag, &[&build_chunk(0x8F, 0, b"unknown2")]).to_vec(),
@@ -518,7 +551,7 @@ fn wire_fuzz_1200_mutated_packets_with_valid_crc_never_panic() {
             sp,
             dp,
             b_vtag,
-            &[&build_sack_chunk(100, 65536, &[(5, 2)], &[])],
+            &[&build_sack_chunk(base_tsn, 65536, &[(5, 2)], &[])],
         )
         .to_vec(),
         // SACK declaring more gap blocks than present in buffer
@@ -533,7 +566,7 @@ fn wire_fuzz_1200_mutated_packets_with_valid_crc_never_panic() {
             )],
         )
         .to_vec(),
-        // Zero-length DATA chunk & truncated DATA header
+        // Truncated DATA header
         build_sctp_packet(
             sp,
             dp,
@@ -548,16 +581,31 @@ fn wire_fuzz_1200_mutated_packets_with_valid_crc_never_panic() {
             &[&build_chunk(CT_RECONFIG, 0, &[0, 13, 0, 4])],
         )
         .to_vec(),
-    ];
+    ]
+}
 
-    let mut rng = Rng::new(0xF022_5C7F_CAFE);
-    let mut tested_by_kind: BTreeMap<usize, usize> = BTreeMap::new();
+#[test]
+fn wire_fuzz_1200_mutated_packets_with_valid_crc_never_panic() {
+    // Capture a live corpus across chunk types, then apply 1,200 deterministic mutations
+    // covering ALL 12 x 6 = 72 (corpus, mutation) pairs with valid CRC32C checksums,
+    // re-establishing B whenever a terminal mutation closes it so every packet hits live state.
+    let mut rng = seed_test_rng(0xF022_5C7F_CAFE);
+    let (mut net, mut sp, mut dp, mut b_vtag, mut base_tsn, mut sample_data) =
+        spawn_fuzz_receiver();
+    let mut corpus = build_fuzz_corpus(sp, dp, b_vtag, base_tsn, &sample_data);
+    let mut pairs_covered = [[false; 6]; 12];
+    let mut reopens = 0usize;
 
     for iter in 0..1200usize {
-        let base = &corpus[iter % corpus.len()];
-        let mut raw = base.clone();
-        let kind = iter % 6;
-        *tested_by_kind.entry(kind).or_default() += 1;
+        if net.b.assoc().is_closed() {
+            (net, sp, dp, b_vtag, base_tsn, sample_data) = spawn_fuzz_receiver();
+            corpus = build_fuzz_corpus(sp, dp, b_vtag, base_tsn, &sample_data);
+            reopens += 1;
+        }
+        let corpus_idx = iter % corpus.len();
+        let kind = (iter / corpus.len()) % 6;
+        pairs_covered[corpus_idx][kind] = true;
+        let mut raw = corpus[corpus_idx].clone();
 
         match kind {
             0 => {
@@ -612,10 +660,15 @@ fn wire_fuzz_1200_mutated_packets_with_valid_crc_never_panic() {
             patch_checksum(&mut raw);
         }
 
-        // Feed into a fresh server endpoint & established receiver; MUST NEVER PANIC.
+        // Feed into active established receiver; MUST NEVER PANIC.
         net.b.receive(net.now, net.a.addr, Bytes::from(raw));
         let _ = net.b.poll_transmits(net.now);
     }
 
-    assert_eq!(tested_by_kind.values().sum::<usize>(), 1200);
+    let covered: usize = pairs_covered.iter().flatten().filter(|&&seen| seen).count();
+    assert_eq!(covered, 72, "all 12 x 6 corpus/mutation pairs must execute");
+    assert!(
+        reopens > 0,
+        "expected terminal mutations to close & re-establish receiver"
+    );
 }

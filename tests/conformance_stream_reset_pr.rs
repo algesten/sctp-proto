@@ -161,9 +161,42 @@ fn multiple_stream_closes_serialize_reconfig_and_all_complete() {
 
     net.a.take_events();
     net.b.take_events();
-    for sid in 0..6u16 {
+
+    // Close stream 0 first so its RECONFIG request (RSN r0) goes in flight, and HOLD it.
+    net.a.assoc_mut().stream(0).unwrap().close().unwrap();
+    let first_reconfig = net.a.poll_transmits(net.now);
+    assert_eq!(first_reconfig.len(), 1);
+    let r0_params: Vec<_> = parse_wire_chunks(&first_reconfig[0])
+        .iter()
+        .filter(|c| c.typ == CT_RECONFIG)
+        .flat_map(|c| parse_reconfig_params(&c.value))
+        .collect();
+    assert_eq!(r0_params.len(), 1);
+    assert_eq!(r0_params[0].0, 13, "expected Outgoing SSN Reset Request");
+    let r0 = r0_params[0].1;
+
+    // While RSN r0 is unacknowledged, close streams 1..6: RFC 6525 §5.1 forbids sending a
+    // second RECONFIG request with a different RSN until r0 completes!
+    for sid in 1..6u16 {
         net.a.assoc_mut().stream(sid).unwrap().close().unwrap();
     }
+    let blocked = net.a.poll_transmits(net.now);
+    for p in &blocked {
+        for ch in parse_wire_chunks(p) {
+            if ch.typ == CT_RECONFIG {
+                for (ptype, seq) in parse_reconfig_params(&ch.value) {
+                    assert!(
+                        ptype != 13 || seq == r0,
+                        "must not transmit competing RECONFIG RSN {seq} while {r0} is in flight"
+                    );
+                }
+            }
+        }
+    }
+
+    // Now deliver first_reconfig and drive to completion: all 6 streams must complete reset!
+    net.b
+        .receive(net.now, net.a.addr, first_reconfig[0].clone());
     net.drive_until_idle(64);
 
     for sid in 0..6u16 {
@@ -195,7 +228,15 @@ fn multiple_stream_closes_serialize_reconfig_and_all_complete() {
 
 #[test]
 fn stream_reset_recovers_when_reconfig_request_or_response_is_dropped() {
-    for drop_direction in ["request", "response"] {
+    // Drop each distinct RECONFIG message class by decoded RFC 6525 parameter type:
+    // 1) A -> B initial Outgoing SSN Reset Request (param type 13)
+    // 2) B -> A reciprocal Outgoing SSN Reset Request (param type 13)
+    // 3) B -> A final standalone Re-configuration Response (param type 16, no implicit req)
+    for drop_case in [
+        "a_request_13",
+        "b_reciprocal_request_13",
+        "b_final_response_16",
+    ] {
         let mut net = SimNet::handshake_with_configs(
             EndpointConfig::new(),
             EndpointConfig::new(),
@@ -219,24 +260,73 @@ fn stream_reset_recovers_when_reconfig_request_or_response_is_dropped() {
 
         net.a.assoc_mut().stream(0).unwrap().close().unwrap();
 
-        let mut dropped = false;
+        let reconfig_has_param = |pkt: &[u8], want_type: u16| -> Option<u32> {
+            parse_wire_chunks(pkt)
+                .iter()
+                .filter(|c| c.typ == CT_RECONFIG)
+                .flat_map(|c| parse_reconfig_params(&c.value))
+                .find(|&(pt, _)| pt == want_type)
+                .map(|(_, seq)| seq)
+        };
+
+        let mut dropped_seq: Option<u32> = None;
+        let mut saw_retry_same_rsn = false;
+        let mut b_resp16_seen = 0usize;
         for _ in 0..64 {
-            net.gather();
-            while let Some(pkt) = net.a_to_b.pop_front() {
-                if !dropped && drop_direction == "request" && has_chunk_type(&pkt, CT_RECONFIG) {
-                    dropped = true;
-                    continue;
+            let mut moved = false;
+            loop {
+                net.gather();
+                let mut progress = false;
+                while let Some(pkt) = net.a_to_b.pop_front() {
+                    progress = true;
+                    if drop_case == "a_request_13" {
+                        if let Some(seq) = reconfig_has_param(&pkt, 13) {
+                            if dropped_seq.is_none() {
+                                dropped_seq = Some(seq);
+                                continue;
+                            } else if dropped_seq == Some(seq) {
+                                saw_retry_same_rsn = true;
+                            }
+                        }
+                    } else if drop_case == "b_final_response_16" {
+                        if let Some(seq) = reconfig_has_param(&pkt, 13) {
+                            if dropped_seq == Some(seq) {
+                                saw_retry_same_rsn = true;
+                            }
+                        }
+                    }
+                    net.b.receive(net.now, net.a.addr, pkt);
+                    net.b.drain_events();
                 }
-                net.b.receive(net.now, net.a.addr, pkt);
-                net.b.drain_events();
-            }
-            while let Some(pkt) = net.b_to_a.pop_front() {
-                if !dropped && drop_direction == "response" && has_chunk_type(&pkt, CT_RECONFIG) {
-                    dropped = true;
-                    continue;
+                while let Some(pkt) = net.b_to_a.pop_front() {
+                    progress = true;
+                    if drop_case == "b_reciprocal_request_13" {
+                        if let Some(seq) = reconfig_has_param(&pkt, 13) {
+                            if dropped_seq.is_none() {
+                                dropped_seq = Some(seq);
+                                continue;
+                            } else if dropped_seq == Some(seq) {
+                                saw_retry_same_rsn = true;
+                            }
+                        }
+                    } else if drop_case == "b_final_response_16" {
+                        if let Some(seq) = reconfig_has_param(&pkt, 16) {
+                            b_resp16_seen += 1;
+                            // 1st B->A param_16 was already implicitly acked by B's req13;
+                            // 2nd B->A param_16 is the sole ACK for A's follow-up request!
+                            if b_resp16_seen == 2 && dropped_seq.is_none() {
+                                dropped_seq = Some(seq);
+                                continue;
+                            }
+                        }
+                    }
+                    net.a.receive(net.now, net.b.addr, pkt);
+                    net.a.drain_events();
                 }
-                net.a.receive(net.now, net.b.addr, pkt);
-                net.a.drain_events();
+                if !progress {
+                    break;
+                }
+                moved = true;
             }
             if net
                 .a
@@ -244,26 +334,28 @@ fn stream_reset_recovers_when_reconfig_request_or_response_is_dropped() {
                 && net
                     .b
                     .has_stream_event(|e| matches!(e, StreamEvent::ResetComplete { id: 0 }))
+                && saw_retry_same_rsn
             {
                 break;
             }
-            if net.a_to_b.is_empty()
-                && net.b_to_a.is_empty()
-                && net.advance_to_next_timeout().is_none()
-            {
+            if !moved && net.advance_to_next_timeout().is_none() {
                 break;
             }
         }
-        assert!(dropped, "expected to drop {drop_direction}");
+        assert!(dropped_seq.is_some(), "expected to drop {drop_case}");
+        assert!(
+            saw_retry_same_rsn,
+            "expected retransmission with same RSN after dropping {drop_case}"
+        );
         assert!(
             net.a
                 .has_stream_event(|e| matches!(e, StreamEvent::ResetComplete { id: 0 })),
-            "A did not finish reset after dropping {drop_direction}"
+            "A did not finish reset after dropping {drop_case}"
         );
         assert!(
             net.b
                 .has_stream_event(|e| matches!(e, StreamEvent::ResetComplete { id: 0 })),
-            "B did not finish reset after dropping {drop_direction}"
+            "B did not finish reset after dropping {drop_case}"
         );
     }
 }
@@ -284,10 +376,24 @@ fn deferred_reset_preserves_unread_old_generation_while_unrelated_stream_continu
         .write(b"stream2-msg1")
         .unwrap();
     net.drive_until_idle(16);
+    net.b.take_events();
 
     // Leave stream 1 UNREAD on B while A closes stream 1
     net.a.assoc_mut().stream(1).unwrap().close().unwrap();
     net.drive_until_idle(32);
+
+    // Before B reads stream 1's buffered old-generation message, NEITHER Finished NOR
+    // ResetComplete may have been emitted for stream 1!
+    assert!(
+        !net.b
+            .has_stream_event(|e| matches!(e, StreamEvent::Finished { id: 1 })),
+        "Finished must wait until unread pre-reset messages are drained"
+    );
+    assert!(
+        !net.b
+            .has_stream_event(|e| matches!(e, StreamEvent::ResetComplete { id: 1 })),
+        "ResetComplete must wait until unread pre-reset messages are drained"
+    );
 
     // Stream 2 must remain completely unaffected and readable!
     net.a
@@ -302,19 +408,28 @@ fn deferred_reset_preserves_unread_old_generation_while_unrelated_stream_continu
     assert_eq!(s2[0].0, b"stream2-msg1");
     assert_eq!(s2[1].0, b"stream2-msg2");
 
-    // Stream 1's unread message from BEFORE the reset is still readable on B,
-    // and Finished only becomes deliverable once drained.
+    // Stream 1's unread message from BEFORE the reset is still readable on B;
+    // draining it triggers Finished followed by ResetComplete in exact order.
+    net.b.take_events();
     let s1 = net.b.read_all_messages(1);
     assert_eq!(s1.len(), 1);
     assert_eq!(s1[0].0, b"stream1-before-reset");
     net.drive_until_idle(16);
+    let s1_terminal: Vec<u8> = net
+        .b
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Stream(StreamEvent::Finished { id: 1 }) => Some(1),
+            Event::Stream(StreamEvent::ResetComplete { id: 1 }) => Some(2),
+            _ => None,
+        })
+        .collect();
     assert!(
-        net.b
-            .has_stream_event(|e| matches!(e, StreamEvent::Finished { id: 1 }))
-    );
-    assert!(
-        net.b
-            .has_stream_event(|e| matches!(e, StreamEvent::ResetComplete { id: 1 }))
+        !s1_terminal.is_empty()
+            && s1_terminal.len() % 2 == 0
+            && s1_terminal.chunks_exact(2).all(|pair| pair == [1, 2]),
+        "expected paired [Finished, ResetComplete] after reading retiring stream, got {s1_terminal:?}"
     );
 }
 

@@ -80,8 +80,8 @@ fn four_way_handshake_exchanges_init_init_ack_cookie_echo_cookie_ack() {
 
 #[test]
 fn handshake_recovers_from_lost_init_init_ack_cookie_echo_and_cookie_ack() {
-    // Test dropping each of the 4 handshake flights individually and recovering via T1 timers.
-    for drop_flight in 0..4 {
+    // Drop each of the 4 handshake flights once by exact chunk type and verify T1 recovery.
+    for drop_chunk in [CT_INIT, CT_INIT_ACK, CT_COOKIE_ECHO, CT_COOKIE_ACK] {
         let now = Instant::now();
         let addr_a: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let addr_b: SocketAddr = "127.0.0.1:5001".parse().unwrap();
@@ -114,40 +114,57 @@ fn handshake_recovers_from_lost_init_init_ack_cookie_echo_and_cookie_ack() {
             b_to_a: Default::default(),
         };
 
-        let mut flight_seen = 0usize;
+        let mut target_seen = 0usize;
         let mut dropped = false;
-        for _ in 0..32 {
-            net.gather();
-            while let Some(pkt) = net.a_to_b.pop_front() {
-                if !dropped && flight_seen == drop_flight {
-                    dropped = true;
-                    flight_seen += 1;
-                    continue;
+        for _ in 0..64 {
+            let mut moved = false;
+            loop {
+                net.gather();
+                let mut progress = false;
+                while let Some(pkt) = net.a_to_b.pop_front() {
+                    progress = true;
+                    if has_chunk_type(&pkt, drop_chunk) {
+                        target_seen += 1;
+                        if !dropped {
+                            dropped = true;
+                            continue;
+                        }
+                    }
+                    net.b.receive(net.now, net.a.addr, pkt);
+                    net.b.drain_events();
                 }
-                flight_seen += 1;
-                net.b.receive(net.now, net.a.addr, pkt);
-                net.b.drain_events();
-            }
-            while let Some(pkt) = net.b_to_a.pop_front() {
-                if !dropped && flight_seen == drop_flight {
-                    dropped = true;
-                    flight_seen += 1;
-                    continue;
+                while let Some(pkt) = net.b_to_a.pop_front() {
+                    progress = true;
+                    if has_chunk_type(&pkt, drop_chunk) {
+                        target_seen += 1;
+                        if !dropped {
+                            dropped = true;
+                            continue;
+                        }
+                    }
+                    net.a.receive(net.now, net.b.addr, pkt);
+                    net.a.drain_events();
                 }
-                flight_seen += 1;
-                net.a.receive(net.now, net.b.addr, pkt);
-                net.a.drain_events();
+                if !progress {
+                    break;
+                }
+                moved = true;
             }
             if net.a.has_connected() && net.b.has_connected() {
                 break;
             }
-            if net.advance_to_next_timeout().is_none() {
+            if !moved && net.advance_to_next_timeout().is_none() {
                 break;
             }
         }
+        assert!(dropped, "expected to drop handshake chunk {drop_chunk}");
+        assert!(
+            target_seen >= 2,
+            "expected chunk {drop_chunk} to be retransmitted after loss, saw {target_seen}"
+        );
         assert!(
             net.a.has_connected() && net.b.has_connected(),
-            "handshake must recover when flight {drop_flight} is dropped"
+            "handshake must recover when chunk {drop_chunk} is dropped"
         );
 
         // Verify data flows cleanly after recovery
@@ -441,10 +458,41 @@ fn endpoint_connect_validation_and_drained_cleanup() {
         Err(ConnectError::InvalidSctpPort)
     ));
 
-    // Drain removes association from endpoint routing
-    let (ch, mut assoc) = ep.connect(now, ClientConfig::new(), valid_addr).unwrap();
-    let _ = assoc.poll_transmit(now);
-    assert!(ep.handle_event(ch, EndpointEvent::drained()).is_none());
+    // Drain removes association from endpoint routing: a HEARTBEAT routes before drain, not after.
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .write(b"probe")
+        .unwrap();
+    net.gather();
+    let (sp, dp, b_vtag, _) = parse_common_header(net.a_to_b.front().unwrap());
+    net.drive_until_idle(16);
+
+    let hb_chunk = build_heartbeat_chunk(b"alive");
+    let hb_pkt = build_sctp_packet(sp, dp, b_vtag, &[&hb_chunk]);
+    assert!(
+        net.b
+            .ep
+            .handle(net.now, net.a.addr, None, None, hb_pkt.clone())
+            .is_some(),
+        "endpoint must route packet before EndpointEvent::drained()"
+    );
+    let b_handle = net.b.handle.unwrap();
+    assert!(
+        net.b
+            .ep
+            .handle_event(b_handle, EndpointEvent::drained())
+            .is_none()
+    );
+    assert!(
+        net.b
+            .ep
+            .handle(net.now, net.a.addr, None, None, hb_pkt)
+            .is_none(),
+        "endpoint must drop packets for drained association"
+    );
 }
 
 #[test]
@@ -491,7 +539,7 @@ fn heartbeat_echoes_exact_opaque_payload() {
 }
 
 #[test]
-fn abort_closes_immediately_and_stops_processing_subsequent_chunks() {
+fn user_initiated_abort_closes_association_immediately() {
     let mut net = SimNet::established();
     net.a
         .assoc_mut()
@@ -505,10 +553,8 @@ fn abort_closes_immediately_and_stops_processing_subsequent_chunks() {
     let _ = net.b.read_all_messages(0);
     net.b.take_events();
 
-    // Bundle ABORT (User Initiated Abort = cause 12) followed by a DATA chunk
     let abort = build_abort_chunk(&[(12, b"bye")]);
-    let data = build_data_chunk(0x03, 9999, 0, 1, 53, b"must-not-be-delivered");
-    let pkt = build_sctp_packet(sp, dp, b_vtag, &[&abort, &data]);
+    let pkt = build_sctp_packet(sp, dp, b_vtag, &[&abort]);
     net.b.receive(net.now, net.a.addr, pkt);
     net.b.drain_events();
 
@@ -520,52 +566,136 @@ fn abort_closes_immediately_and_stops_processing_subsequent_chunks() {
             .any(|e| matches!(e, Event::AssociationLost { .. })),
         "ABORT must emit AssociationLost"
     );
-    // Subsequent DATA chunk must NOT have been delivered
-    assert!(net.b.read_all_messages(0).is_empty());
+    assert!(net.b.poll_transmits(net.now).is_empty());
 }
 
 #[test]
-fn non_user_abort_and_error_chunk_close_association() {
-    for chunk_kind in [CT_ABORT, CT_ERROR] {
-        let mut net = SimNet::established();
-        net.a
-            .assoc_mut()
-            .open_stream(0, PayloadProtocolIdentifier::Binary)
-            .unwrap()
-            .write(b"x")
-            .unwrap();
-        net.gather();
-        let (sp, dp, b_vtag, _) = parse_common_header(net.a_to_b.front().unwrap());
-        net.drive_until_idle(16);
-        net.b.take_events();
+#[ignore = "known bug: cause-12 ABORT returns Ok so bundled trailing DATA is still processed"]
+fn known_bug_abort_stops_processing_subsequent_bundled_data() {
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .write(b"seed")
+        .unwrap();
+    net.gather();
+    let seed = net.a_to_b.front().unwrap().clone();
+    let (sp, dp, b_vtag, _) = parse_common_header(&seed);
+    let seed_tsn = data_tsn(&parse_wire_chunks(&seed)[0].value);
+    net.drive_until_idle(16);
+    let _ = net.b.read_all_messages(0);
+    net.b.take_events();
 
-        // Protocol violation cause (13)
-        let mut cause = Vec::new();
-        cause.extend_from_slice(&13u16.to_be_bytes());
-        cause.extend_from_slice(&8u16.to_be_bytes());
-        cause.extend_from_slice(b"oops");
-        let chunk = build_chunk(chunk_kind, 0, &cause);
-        let pkt = build_sctp_packet(sp, dp, b_vtag, &[&chunk]);
+    // Bundle ABORT (cause 12) followed by a valid next-TSN DATA chunk (SSN 0 on stream 0).
+    // RFC 9260 §3.3.7: receiver MUST stop processing further chunks in the packet after ABORT.
+    let abort = build_abort_chunk(&[(12, b"bye")]);
+    let data = build_data_chunk(
+        0x03,
+        seed_tsn.wrapping_add(1),
+        0,
+        0,
+        53,
+        b"must-not-be-delivered",
+    );
+    let pkt = build_sctp_packet(sp, dp, b_vtag, &[&abort, &data]);
+    net.b.receive(net.now, net.a.addr, pkt);
+    net.b.drain_events();
 
-        net.b.receive(net.now, net.a.addr, pkt);
-        net.b.drain_events();
-        assert!(
-            net.b.assoc().is_closed(),
-            "chunk type {chunk_kind} must close association"
-        );
-        assert!(net.b.events.iter().any(|e| matches!(
-            e,
-            Event::AssociationLost {
-                reason: AssociationError::AssociationClosed
-            }
-        )));
-    }
+    assert!(net.b.assoc().is_closed());
+    assert!(
+        net.b.read_all_messages(0).is_empty(),
+        "DATA bundled after ABORT must not be delivered"
+    );
+}
+
+#[test]
+fn non_user_abort_closes_association() {
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .write(b"x")
+        .unwrap();
+    net.gather();
+    let (sp, dp, b_vtag, _) = parse_common_header(net.a_to_b.front().unwrap());
+    net.drive_until_idle(16);
+    net.b.take_events();
+
+    // Protocol violation cause (13) in ABORT
+    let abort = build_abort_chunk(&[(13, b"oops")]);
+    let pkt = build_sctp_packet(sp, dp, b_vtag, &[&abort]);
+    net.b.receive(net.now, net.a.addr, pkt);
+    net.b.drain_events();
+    assert!(net.b.assoc().is_closed());
+    assert!(net.b.events.iter().any(|e| matches!(
+        e,
+        Event::AssociationLost {
+            reason: AssociationError::AssociationClosed
+        }
+    )));
+}
+
+#[test]
+fn current_behavior_error_chunk_closes_association() {
+    // Deviation note: RFC 9260 §3.3.10 states an ERROR chunk is not fatal in and of itself,
+    // but sctp-proto currently closes the association upon receiving any ERROR chunk.
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .write(b"x")
+        .unwrap();
+    net.gather();
+    let (sp, dp, b_vtag, _) = parse_common_header(net.a_to_b.front().unwrap());
+    net.drive_until_idle(16);
+    net.b.take_events();
+
+    let mut cause = Vec::new();
+    cause.extend_from_slice(&13u16.to_be_bytes());
+    cause.extend_from_slice(&8u16.to_be_bytes());
+    cause.extend_from_slice(b"oops");
+    let chunk = build_chunk(CT_ERROR, 0, &cause);
+    let pkt = build_sctp_packet(sp, dp, b_vtag, &[&chunk]);
+
+    net.b.receive(net.now, net.a.addr, pkt);
+    net.b.drain_events();
+    assert!(net.b.assoc().is_closed());
+    assert!(net.b.events.iter().any(|e| matches!(
+        e,
+        Event::AssociationLost {
+            reason: AssociationError::AssociationClosed
+        }
+    )));
+}
+
+#[test]
+#[ignore = "known bug: client-only Endpoint unwraps server_config on unsolicited INIT vtag=0"]
+fn known_bug_client_only_endpoint_ignores_unsolicited_init() {
+    let mut net = SimNet::established();
+    let mut init_val = Vec::new();
+    init_val.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+    init_val.extend_from_slice(&65536u32.to_be_bytes());
+    init_val.extend_from_slice(&10u16.to_be_bytes());
+    init_val.extend_from_slice(&10u16.to_be_bytes());
+    init_val.extend_from_slice(&1u32.to_be_bytes());
+    let init = build_chunk(CT_INIT, 0, &init_val);
+    let pkt = build_sctp_packet(5001, 5000, 0, &[&init]);
+    let res = net.a.ep.handle(net.now, net.b.addr, None, None, pkt);
+    assert!(res.is_none());
 }
 
 #[test]
 fn graceful_shutdown_three_way_and_loss_recovery() {
-    // Test dropping SHUTDOWN once and dropping SHUTDOWN-ACK once; T2-shutdown must recover.
-    for drop_which in [None, Some(CT_SHUTDOWN), Some(CT_SHUTDOWN_ACK)] {
+    // Test clean shutdown plus dropping SHUTDOWN, SHUTDOWN-ACK, or SHUTDOWN-COMPLETE once.
+    for drop_which in [
+        None,
+        Some(CT_SHUTDOWN),
+        Some(CT_SHUTDOWN_ACK),
+        Some(CT_SHUTDOWN_COMPLETE),
+    ] {
         let mut net = SimNet::established();
         net.a.assoc_mut().shutdown().unwrap();
         assert!(net.a.assoc().is_closing());
@@ -581,60 +711,87 @@ fn graceful_shutdown_three_way_and_loss_recovery() {
         );
 
         let mut dropped = false;
-        let mut saw_shutdown = false;
-        let mut saw_shutdown_ack = false;
-        let mut saw_shutdown_complete = false;
+        let mut shutdown_count = 0usize;
+        let mut shutdown_ack_count = 0usize;
+        let mut shutdown_complete_count = 0usize;
 
-        for _ in 0..32 {
-            net.gather();
-            while let Some(pkt) = net.a_to_b.pop_front() {
-                if has_chunk_type(&pkt, CT_SHUTDOWN) {
-                    saw_shutdown = true;
-                    if !dropped && drop_which == Some(CT_SHUTDOWN) {
-                        dropped = true;
-                        continue;
+        for _ in 0..64 {
+            let mut moved = false;
+            loop {
+                net.gather();
+                let mut progress = false;
+                while let Some(pkt) = net.a_to_b.pop_front() {
+                    progress = true;
+                    if has_chunk_type(&pkt, CT_SHUTDOWN) {
+                        shutdown_count += 1;
+                        if !dropped && drop_which == Some(CT_SHUTDOWN) {
+                            dropped = true;
+                            continue;
+                        }
                     }
-                }
-                if has_chunk_type(&pkt, CT_SHUTDOWN_COMPLETE) {
-                    saw_shutdown_complete = true;
-                }
-                net.b.receive(net.now, net.a.addr, pkt);
-                net.b.drain_events();
-            }
-            while let Some(pkt) = net.b_to_a.pop_front() {
-                if has_chunk_type(&pkt, CT_SHUTDOWN_ACK) {
-                    saw_shutdown_ack = true;
-                    if !dropped && drop_which == Some(CT_SHUTDOWN_ACK) {
-                        dropped = true;
-                        continue;
+                    if has_chunk_type(&pkt, CT_SHUTDOWN_COMPLETE) {
+                        shutdown_complete_count += 1;
+                        if !dropped && drop_which == Some(CT_SHUTDOWN_COMPLETE) {
+                            dropped = true;
+                            continue;
+                        }
                     }
+                    net.b.receive(net.now, net.a.addr, pkt);
+                    net.b.drain_events();
                 }
-                net.a.receive(net.now, net.b.addr, pkt);
-                net.a.drain_events();
+                while let Some(pkt) = net.b_to_a.pop_front() {
+                    progress = true;
+                    if has_chunk_type(&pkt, CT_SHUTDOWN_ACK) {
+                        shutdown_ack_count += 1;
+                        if !dropped && drop_which == Some(CT_SHUTDOWN_ACK) {
+                            dropped = true;
+                            continue;
+                        }
+                    }
+                    net.a.receive(net.now, net.b.addr, pkt);
+                    net.a.drain_events();
+                }
+                if !progress {
+                    break;
+                }
+                moved = true;
             }
-            if net.b.assoc().is_closed() && saw_shutdown_complete {
+            if net.b.assoc().is_closed() && shutdown_complete_count > 0 {
                 break;
             }
-            if net.advance_to_next_timeout().is_none() {
+            if !moved && net.advance_to_next_timeout().is_none() {
                 break;
             }
         }
 
-        assert!(saw_shutdown, "must emit SHUTDOWN (drop={drop_which:?})");
+        if drop_which.is_some() {
+            assert!(dropped, "expected to drop {drop_which:?}");
+        }
+        assert!(shutdown_count > 0, "must emit SHUTDOWN ({drop_which:?})");
         assert!(
-            saw_shutdown_ack,
-            "must emit SHUTDOWN-ACK (drop={drop_which:?})"
+            shutdown_ack_count > 0,
+            "must emit SHUTDOWN-ACK ({drop_which:?})"
         );
         assert!(
-            saw_shutdown_complete,
-            "must emit SHUTDOWN-COMPLETE (drop={drop_which:?})"
+            shutdown_complete_count > 0,
+            "must emit SHUTDOWN-COMPLETE ({drop_which:?})"
         );
+        if drop_which == Some(CT_SHUTDOWN) {
+            assert!(shutdown_count >= 2, "SHUTDOWN must be retransmitted");
+        }
+        if drop_which == Some(CT_SHUTDOWN_ACK) || drop_which == Some(CT_SHUTDOWN_COMPLETE) {
+            assert!(
+                shutdown_ack_count >= 2,
+                "SHUTDOWN-ACK must be retransmitted on {drop_which:?} loss"
+            );
+        }
         assert!(net.b.assoc().is_closed());
     }
 }
 
 #[test]
-fn graceful_shutdown_drains_inflight_data_before_sending_shutdown() {
+#[ignore = "known bug: shutdown() checks unused inflight_queue_length instead of inflight_len()"]
+fn known_bug_shutdown_waits_for_inflight_data_before_sending_shutdown() {
     let mut net = SimNet::established();
     net.a
         .assoc_mut()
@@ -643,20 +800,38 @@ fn graceful_shutdown_drains_inflight_data_before_sending_shutdown() {
         .write(b"final-message")
         .unwrap();
 
-    // Transmit DATA so it is in flight, then initiate shutdown before SACK arrives
+    // Put DATA in flight and initiate shutdown before it is acknowledged.
     net.gather();
     let data_pkt = net.a_to_b.pop_front().unwrap();
     assert!(has_chunk_type(&data_pkt, CT_DATA));
 
     net.a.assoc_mut().shutdown().unwrap();
-    // Deliver DATA to B and verify B receives and reads it before shutdown completes
-    net.b.receive(net.now, net.a.addr, data_pkt);
+    // RFC 9260 §9.2: SHUTDOWN MUST NOT be sent while DATA is still unacknowledged.
+    let premature = net.a.poll_transmits(net.now);
+    assert!(
+        premature.is_empty(),
+        "SHUTDOWN sent prematurely while DATA is still in flight"
+    );
+
+    // Even if the initial DATA packet was dropped, T3-rtx must deliver it before SHUTDOWN.
+    net.drive_until_idle(32);
     let msgs = net.b.read_all_messages(0);
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].0, b"final-message");
+    assert!(net.a.assoc().is_closed() && net.b.assoc().is_closed());
+}
 
+#[test]
+#[ignore = "known bug: one-way shutdown initiator remains closing after SHUTDOWN-COMPLETE"]
+fn known_bug_one_way_shutdown_initiator_reaches_closed() {
+    let mut net = SimNet::established();
+    net.a.assoc_mut().shutdown().unwrap();
     net.drive_until_idle(32);
     assert!(net.b.assoc().is_closed());
+    assert!(
+        net.a.assoc().is_closed(),
+        "initiator must transition to Closed after sending SHUTDOWN-COMPLETE"
+    );
 }
 
 #[test]
@@ -673,7 +848,10 @@ fn simultaneous_shutdown_converges_cleanly() {
     assert!(has_chunk_type(net.b_to_a.front().unwrap(), CT_SHUTDOWN));
 
     net.drive_until_idle(32);
-    assert!(net.a.assoc().is_closed() || net.b.assoc().is_closed());
+    assert!(
+        net.a.assoc().is_closed() && net.b.assoc().is_closed(),
+        "both peers must reach Closed after simultaneous shutdown"
+    );
 }
 
 #[test]

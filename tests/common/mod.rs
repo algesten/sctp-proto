@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -19,6 +21,43 @@ use sctp_proto::ServerConfig;
 use sctp_proto::StreamEvent;
 use sctp_proto::TransportConfig;
 use sctp_proto::generate_snap_token;
+use sctp_proto::set_fill;
+
+thread_local! {
+    static TEST_RNG_STATE: Cell<u64> = const { Cell::new(0x9e37_79b9_7f4a_7c15) };
+}
+static INSTALL_TEST_FILL: Once = Once::new();
+
+fn thread_local_fill(buf: &mut [u8]) {
+    TEST_RNG_STATE.with(|cell| {
+        let mut s = cell.get();
+        if s == 0 {
+            s = 0x9e37_79b9_7f4a_7c15;
+        }
+        for chunk in buf.chunks_mut(8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let bytes = s.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        cell.set(s);
+    });
+}
+
+/// Seed both the library's RNG (for the calling thread) and return a deterministic `Rng`.
+pub fn seed_test_rng(seed: u64) -> Rng {
+    INSTALL_TEST_FILL.call_once(|| {
+        let _ = set_fill(thread_local_fill);
+    });
+    let s = if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    };
+    TEST_RNG_STATE.with(|cell| cell.set(s));
+    Rng::new(s ^ 0xA5A5_5A5A_1234_5678)
+}
 
 // Standard SCTP chunk type constants (RFC 9260 / RFC 3758 / RFC 6525).
 pub const CT_DATA: u8 = 0;
@@ -175,23 +214,116 @@ pub fn parse_common_header(pkt: &[u8]) -> (u16, u16, u32, u32) {
     )
 }
 
-/// Parse all chunk TLVs from a raw SCTP packet.
+/// Independently verify an emitted SCTP packet's CRC32C checksum, complete TLV chunk
+/// framing, and RFC 9260 §3.2 zero-filled chunk padding.
+pub fn verify_emitted_packet(pkt: &[u8]) {
+    assert!(
+        pkt.len() >= 12,
+        "emitted SCTP packet shorter than 12B header: {}",
+        pkt.len()
+    );
+    let (_, _, _, wire_crc) = parse_common_header(pkt);
+    let mut zeroed = pkt.to_vec();
+    zeroed[8..12].fill(0);
+    assert_eq!(
+        wire_crc,
+        crc32c(&zeroed),
+        "emitted SCTP packet has invalid CRC32C (len={})",
+        pkt.len()
+    );
+    let mut pos = 12;
+    let mut chunk_count = 0usize;
+    while pos < pkt.len() {
+        assert!(
+            pos + 4 <= pkt.len(),
+            "trailing truncated chunk header at offset {pos} of {}",
+            pkt.len()
+        );
+        let len = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]) as usize;
+        assert!(len >= 4, "chunk length {len} < 4 at offset {pos}");
+        assert!(
+            pos + len <= pkt.len(),
+            "chunk overruns packet: pos={pos} len={len} pkt={}",
+            pkt.len()
+        );
+        let padded = (len + 3) & !3;
+        let pad_end = (pos + padded).min(pkt.len());
+        // RFC 9260 §3.2: sender MUST zero-fill all padding bytes.
+        for (i, &b) in pkt[pos + len..pad_end].iter().enumerate() {
+            assert_eq!(
+                b,
+                0,
+                "non-zero outbound padding byte {b:#x} at offset {}",
+                pos + len + i
+            );
+        }
+        // Any non-final chunk must be padded to a 4-byte boundary inside the packet.
+        if pos + len < pkt.len() {
+            assert!(
+                pos + padded <= pkt.len(),
+                "non-final chunk missing padding before next chunk"
+            );
+        }
+        pos += padded;
+        chunk_count += 1;
+    }
+    assert!(chunk_count > 0, "emitted packet contains zero chunks");
+}
+
+/// Parse all chunk TLVs from a valid SCTP packet, asserting exact framing with no trailing junk.
 pub fn parse_wire_chunks(pkt: &[u8]) -> Vec<WireChunk> {
+    assert!(pkt.len() >= 12, "packet shorter than 12B common header");
     let mut out = Vec::new();
     let mut pos = 12;
-    while pos + 4 <= pkt.len() {
+    while pos < pkt.len() {
+        assert!(
+            pos + 4 <= pkt.len(),
+            "trailing bytes at offset {pos} of {}",
+            pkt.len()
+        );
         let typ = pkt[pos];
         let flags = pkt[pos + 1];
         let len = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]) as usize;
-        if len < 4 || pos + len > pkt.len() {
-            break;
-        }
+        assert!(len >= 4, "invalid chunk length {len} at offset {pos}");
+        assert!(
+            pos + len <= pkt.len(),
+            "chunk length {len} exceeds packet length {} at offset {pos}",
+            pkt.len()
+        );
         out.push(WireChunk {
             typ,
             flags,
             value: pkt[pos + 4..pos + len].to_vec(),
         });
-        pos += (len + 3) & !3;
+        let padded = (len + 3) & !3;
+        if pos + padded >= pkt.len() {
+            pos = pkt.len();
+        } else {
+            pos += padded;
+        }
+    }
+    out
+}
+
+/// Decode RFC 6525 RECONFIG parameters as `(param_type, request_or_response_seq_num)`.
+/// Param types: 13 = Outgoing SSN Reset Request, 14 = Incoming SSN Reset Request,
+/// 16 = Re-configuration Response.
+pub fn parse_reconfig_params(val: &[u8]) -> Vec<(u16, u32)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < val.len() {
+        assert!(pos + 8 <= val.len(), "truncated RECONFIG param at {pos}");
+        let ptype = u16::from_be_bytes([val[pos], val[pos + 1]]);
+        let plen = u16::from_be_bytes([val[pos + 2], val[pos + 3]]) as usize;
+        assert!(plen >= 8 && pos + plen <= val.len());
+        let seq = u32::from_be_bytes([val[pos + 4], val[pos + 5], val[pos + 6], val[pos + 7]]);
+        out.push((ptype, seq));
+        let padded = (plen + 3) & !3;
+        if pos + padded >= val.len() {
+            pos = val.len();
+        } else {
+            pos += padded;
+        }
     }
     out
 }
@@ -210,6 +342,12 @@ pub fn parse_sack_value(val: &[u8]) -> ParsedSack {
     let a_rwnd = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
     let n_gaps = u16::from_be_bytes([val[8], val[9]]) as usize;
     let n_dups = u16::from_be_bytes([val[10], val[11]]) as usize;
+    assert_eq!(
+        val.len(),
+        12 + 4 * (n_gaps + n_dups),
+        "SACK value length mismatch: len={}, n_gaps={n_gaps}, n_dups={n_dups}",
+        val.len()
+    );
     let mut pos = 12;
     let mut gaps = Vec::with_capacity(n_gaps);
     for _ in 0..n_gaps {
@@ -361,7 +499,10 @@ impl SimPeer {
                 break;
             };
             if let Payload::RawEncode(pkts) = t.payload {
-                out.extend(pkts);
+                for pkt in pkts {
+                    verify_emitted_packet(&pkt);
+                    out.push(pkt);
+                }
             }
         }
         self.drain_events();
@@ -556,16 +697,26 @@ impl SimNet {
         self.b.handle_timeout(self.now);
     }
 
-    /// Drive packets (and timers when no packets are moving) until quiescent or `max_rounds`.
-    pub fn drive_until_idle(&mut self, max_rounds: usize) {
+    /// Drive packets and timers until quiescent, returning `true` if quiescent or `false` if
+    /// `max_rounds` expired first.
+    pub fn drive_bounded(&mut self, max_rounds: usize) -> bool {
         for _ in 0..max_rounds {
             if self.step() > 0 {
                 continue;
             }
-            if self.advance_to_next_timeout().is_some() && self.step() > 0 {
+            if self.advance_to_next_timeout().is_some() {
                 continue;
             }
-            break;
+            return true;
         }
+        false
+    }
+
+    /// Drive packets and timers until quiescent, panicking if `max_rounds` is exhausted.
+    pub fn drive_until_idle(&mut self, max_rounds: usize) {
+        assert!(
+            self.drive_bounded(max_rounds),
+            "SimNet::drive_until_idle exceeded {max_rounds} rounds without reaching quiescence"
+        );
     }
 }

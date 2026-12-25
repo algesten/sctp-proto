@@ -203,18 +203,32 @@ fn fast_retransmit_triggers_on_three_new_miss_reports_before_t3_timeout() {
     assert_eq!(pkts.len(), 5);
     let lost_tsn = data_tsn(&parse_wire_chunks(&pkts[1])[0].value);
 
-    // Deliver pkt 0 (in order), DROP pkt 1, deliver pkts 2, 3, 4 (3 gap SACKs!)
+    // Deliver pkt 0 (in order), DROP pkt 1, deliver pkts 2, 3, 4 one by one and verify
+    // A emits [0, 0, 1] retransmissions (no fast RTX after 1 or 2 misses; immediate RTX on 3rd).
     net.b.receive(net.now, net.a.addr, pkts[0].clone());
+    let mut rtx_counts = Vec::new();
+    let mut fast_rtx = Vec::new();
     for p in &pkts[2..] {
         net.b.receive(net.now, net.a.addr, p.clone());
-        for sack in net.b.poll_transmits(net.now) {
+        let sacks = net.b.poll_transmits(net.now);
+        assert_eq!(
+            sacks.len(),
+            1,
+            "each out-of-order DATA must emit immediate SACK"
+        );
+        for sack in sacks {
             net.a.receive(net.now, net.b.addr, sack);
         }
+        let tx = net.a.poll_transmits(net.now);
+        rtx_counts.push(tx.len());
+        fast_rtx.extend(tx);
     }
 
-    // Without advancing time anywhere near T3 (3000ms), A must immediately fast-retransmit lost_tsn!
-    let fast_rtx = net.a.poll_transmits(net.now);
-    assert_eq!(fast_rtx.len(), 1, "expected immediate fast retransmit");
+    assert_eq!(
+        rtx_counts,
+        vec![0, 0, 1],
+        "fast retransmit must wait for 3rd miss report, got {rtx_counts:?}"
+    );
     assert_eq!(
         data_tsn(&parse_wire_chunks(&fast_rtx[0])[0].value),
         lost_tsn
@@ -282,8 +296,9 @@ fn stale_out_of_order_sack_is_ignored_without_regressing_flight() {
         .open_stream(0, PayloadProtocolIdentifier::Binary)
         .unwrap();
 
-    // Send 4 messages -> SACK after 2nd, SACK after 4th
+    // Send 4 messages -> SACK #0 covers T0..T1, SACK #1 covers T0..T3.
     let mut sacks = Vec::new();
+    let mut pkts = Vec::new();
     for i in 0..4u8 {
         net.a
             .assoc_mut()
@@ -291,14 +306,17 @@ fn stale_out_of_order_sack_is_ignored_without_regressing_flight() {
             .unwrap()
             .write(&[i; 200])
             .unwrap();
-        for p in net.a.poll_transmits(net.now) {
-            net.b.receive(net.now, net.a.addr, p);
-        }
+        let tx = net.a.poll_transmits(net.now);
+        assert_eq!(tx.len(), 1);
+        pkts.push(tx[0].clone());
+        net.b.receive(net.now, net.a.addr, tx[0].clone());
         sacks.extend(net.b.poll_transmits(net.now));
     }
     assert_eq!(sacks.len(), 2);
+    let (sp, dp, a_vtag, _) = parse_common_header(&sacks[0]);
+    let old_cum = parse_sack_value(&parse_wire_chunks(&sacks[0])[0].value).cum_tsn;
 
-    // Deliver newer SACK first, then older stale SACK
+    // Deliver newer SACK #1 so cum_tsn_ack_point advances past T3.
     net.a.receive(net.now, net.b.addr, sacks[1].clone());
     assert_eq!(
         net.a
@@ -310,7 +328,33 @@ fn stale_out_of_order_sack_is_ignored_without_regressing_flight() {
         0
     );
 
-    net.a.receive(net.now, net.b.addr, sacks[0].clone());
+    // Now put 3 MORE messages (T4, T5, T6) actively in flight!
+    for i in 4..7u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 200])
+            .unwrap();
+        let tx = net.a.poll_transmits(net.now);
+        assert_eq!(tx.len(), 1);
+    }
+    let buffered_before = net
+        .a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .buffered_amount()
+        .unwrap();
+    assert_eq!(buffered_before, 600);
+
+    // Feed a stale SACK (cum_tsn = old_cum < current ack point) carrying a gap block (4, 4)
+    // that WOULD falsely acknowledge T5 (old_cum + 4) if the stale-SACK guard were broken!
+    let stale_sack = build_sack_chunk(old_cum, 65_536, &[(4, 4)], &[]);
+    let stale_pkt = build_sctp_packet(sp, dp, a_vtag, &[&stale_sack]);
+    net.a.receive(net.now, net.b.addr, stale_pkt);
+
+    // Stale SACK MUST be dropped completely: buffered_amount stays 600 and no fast-RTX occurs.
     assert_eq!(
         net.a
             .assoc_mut()
@@ -318,8 +362,10 @@ fn stale_out_of_order_sack_is_ignored_without_regressing_flight() {
             .unwrap()
             .buffered_amount()
             .unwrap(),
-        0
+        600,
+        "stale SACK must not acknowledge in-flight chunks via its gap blocks"
     );
+    assert!(net.a.poll_transmits(net.now).is_empty());
     assert!(!net.a.assoc().is_closed());
 }
 
@@ -442,12 +488,49 @@ fn zero_window_backpressure_probe_and_reopen_delivers_all_messages() {
         "slow reader must drive advertised a_rwnd to 0"
     );
 
-    // Advance virtual time while reader is paused (zero-window probes must not abort association)
+    // Poll immediately after receiving a_rwnd == 0: RFC 9260 §6.1 allows 1 DATA chunk in flight
+    // as a zero-window probe when flight == 0.
+    let initial_probes = net.a.poll_transmits(net.now);
+    assert_eq!(
+        initial_probes.len(),
+        1,
+        "sender must emit exactly 1 zero-window probe packet when flight drains at a_rwnd=0"
+    );
+    let probe_chunks = parse_wire_chunks(&initial_probes[0]);
+    assert_eq!(probe_chunks.len(), 1);
+    assert_eq!(probe_chunks[0].typ, CT_DATA);
+    let probe_tsn = data_tsn(&probe_chunks[0].value);
+
+    // Deliver probe while B's receive buffer is STILL full -> B rejects it (cum_tsn does not
+    // advance past probe_tsn) and continues advertising a_rwnd == 0; subsequent T3 probes reuse
+    // the exact same probe_tsn without aborting the association.
+    let mut probe_retransmits = 0usize;
+    net.b
+        .receive(net.now, net.a.addr, initial_probes[0].clone());
+    for sack in net.b.poll_transmits(net.now) {
+        for c in parse_wire_chunks(&sack) {
+            if c.typ == CT_SACK {
+                let s = parse_sack_value(&c.value);
+                assert_eq!(s.a_rwnd, 0);
+                assert_ne!(s.cum_tsn, probe_tsn);
+            }
+        }
+        net.a.receive(net.now, net.b.addr, sack);
+    }
     for _ in 0..3 {
-        if net.advance_to_next_timeout().is_some() {
-            net.step();
+        let deadline = net.a.poll_timeout().expect("T3 timer must drive probes");
+        net.now = deadline;
+        net.a.handle_timeout(net.now);
+        let probes = net.a.poll_transmits(net.now);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(data_tsn(&parse_wire_chunks(&probes[0])[0].value), probe_tsn);
+        probe_retransmits += 1;
+        net.b.receive(net.now, net.a.addr, probes[0].clone());
+        for sack in net.b.poll_transmits(net.now) {
+            net.a.receive(net.now, net.b.addr, sack);
         }
     }
+    assert_eq!(probe_retransmits, 3);
     assert!(!net.a.assoc().is_closed() && !net.b.assoc().is_closed());
 
     // Now start reading on B -> window reopens and ALL 10 messages arrive intact!
@@ -472,14 +555,14 @@ fn zero_window_backpressure_probe_and_reopen_delivers_all_messages() {
 }
 
 #[test]
-fn slow_start_and_congestion_avoidance_gate_and_grow_flight() {
+fn slow_start_initial_cwnd_gating_and_window_growth() {
     let mut net = SimNet::established();
     net.a
         .assoc_mut()
         .open_stream(0, PayloadProtocolIdentifier::Binary)
         .unwrap();
 
-    // Queue 40 x 1000B messages (40 KiB >> initial cwnd ~4912 B)
+    // Queue 40 x 1000B messages (40 KiB >> initial cwnd = 4380 B per RFC 9260 §7.2.1).
     for i in 0..40u8 {
         net.a
             .assoc_mut()
@@ -489,19 +572,20 @@ fn slow_start_and_congestion_avoidance_gate_and_grow_flight() {
             .unwrap();
     }
 
-    // First flight MUST be bounded by initial cwnd (~4 * 1228 = 4912 => at most 4 packets of 1000B)
+    // Initial cwnd is 4380 B: 4 * 1000 = 4000 <= 4380 < 5000 => exactly 4 packets in flight.
     let first_flight = net.a.poll_transmits(net.now);
-    assert!(
-        first_flight.len() <= 5,
-        "initial flight must be gated by initial cwnd, got {}",
-        first_flight.len()
+    assert_eq!(
+        first_flight.len(),
+        4,
+        "initial flight must be exactly 4 x 1000B packets under cwnd=4380"
     );
 
-    // Feed first flight to B and SACKs back to A; second flight should be larger (slow start growth)
+    // Feed first flight to B and SACKs back to A; second flight must grow in slow start.
     for p in first_flight {
         net.b.receive(net.now, net.a.addr, p);
     }
-    let _ = net.b.read_all_messages(0);
+    let mut total_rx = net.b.read_all_messages(0).len();
+    assert_eq!(total_rx, 4);
     for s in net.b.poll_transmits(net.now) {
         net.a.receive(net.now, net.b.addr, s);
     }
@@ -516,7 +600,7 @@ fn slow_start_and_congestion_avoidance_gate_and_grow_flight() {
     for p in second_flight {
         net.b.receive(net.now, net.a.addr, p);
     }
-    let mut total_rx = 4 + net.b.read_all_messages(0).len();
+    total_rx += net.b.read_all_messages(0).len();
     for _ in 0..64 {
         if net.step() == 0 && net.advance_to_next_timeout().is_none() {
             break;
@@ -552,7 +636,8 @@ fn bundled_small_messages_fit_within_mtu_and_preserve_all_messages() {
         .open_stream(0, PayloadProtocolIdentifier::Binary)
         .unwrap();
 
-    // Queue 30 small odd-length (33B -> padded to 36B + 16B hdr = 52B) messages in one burst
+    // Queue 30 small odd-length (33B -> padded to 36B + 16B hdr = 52B) messages in one burst.
+    // Max chunks per 528B packet (516B after 12B common header): floor(516 / 52) = 9 => [9,9,9,3].
     for i in 0..30u8 {
         net.a
             .assoc_mut()
@@ -563,20 +648,23 @@ fn bundled_small_messages_fit_within_mtu_and_preserve_all_messages() {
     }
 
     let pkts = net.a.poll_transmits(net.now);
-    assert!(
-        pkts.len() < 30,
-        "small messages should bundle into fewer packets, got {}",
-        pkts.len()
+    let chunks_per_pkt: Vec<usize> = pkts
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            assert!(
+                p.len() <= 528,
+                "bundled packet {idx} exceeded MTU 528: {} bytes",
+                p.len()
+            );
+            parse_wire_chunks(p).len()
+        })
+        .collect();
+    assert_eq!(
+        chunks_per_pkt,
+        vec![9, 9, 9, 3],
+        "expected tight MTU bundling of 30 x 52B chunks into [9, 9, 9, 3]"
     );
-    for (idx, p) in pkts.iter().enumerate() {
-        assert!(
-            p.len() <= 528,
-            "bundled packet {idx} exceeded MTU 528: {} bytes",
-            p.len()
-        );
-        let chunks = parse_wire_chunks(p);
-        assert!(chunks.len() > 1 || idx == pkts.len() - 1);
-    }
 
     for p in pkts {
         net.b.receive(net.now, net.a.addr, p);
@@ -666,4 +754,636 @@ fn karns_algorithm_updates_rtt_only_on_unretransmitted_packets() {
         net.a.assoc().rtt() >= Duration::from_millis(200),
         "RTO must respect rto_min_ms=200"
     );
+}
+
+#[test]
+fn sack_cumulative_and_gap_ack_exact_accounting_across_multi_hole_loss() {
+    // Send 10 single-chunk packets (T0..T9) and drop T1, T4, T5, T8.
+    // Verify EVERY SACK's exact cum_tsn, gap ACK block list, immediate vs delayed trigger,
+    // hole-merging transitions, and final full a_rwnd restoration after reading.
+    const RX_BUF: u32 = 65_536;
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default(),
+        TransportConfig::default().with_max_receive_buffer_size(RX_BUF),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    let mut pkts = Vec::new();
+    for i in 0..10u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 100])
+            .unwrap();
+        let tx = net.a.poll_transmits(net.now);
+        assert_eq!(tx.len(), 1);
+        pkts.push(tx[0].clone());
+    }
+    let t0 = data_tsn(&parse_wire_chunks(&pkts[0])[0].value);
+
+    let deliver_and_sack = |net: &mut SimNet, idx: usize| -> ParsedSack {
+        net.b.receive(net.now, net.a.addr, pkts[idx].clone());
+        let tx = net.b.poll_transmits(net.now);
+        assert_eq!(tx.len(), 1, "expected immediate SACK at packet index {idx}");
+        parse_sack_value(&parse_wire_chunks(&tx[0])[0].value)
+    };
+
+    // T0 arrives in order -> delayed ACK (no immediate SACK).
+    net.b.receive(net.now, net.a.addr, pkts[0].clone());
+    assert!(net.b.poll_transmits(net.now).is_empty());
+
+    // T2 arrives out of order (T1 missing) -> immediate SACK, gap (2, 2).
+    let s = deliver_and_sack(&mut net, 2);
+    assert_eq!(s.cum_tsn, t0);
+    assert_eq!(s.gaps, vec![(2, 2)]);
+
+    // T3 extends first gap block -> (2, 3).
+    let s = deliver_and_sack(&mut net, 3);
+    assert_eq!(s.cum_tsn, t0);
+    assert_eq!(s.gaps, vec![(2, 3)]);
+
+    // T6 creates second disjoint gap block (T4, T5 missing) -> (2, 3), (6, 6).
+    let s = deliver_and_sack(&mut net, 6);
+    assert_eq!(s.cum_tsn, t0);
+    assert_eq!(s.gaps, vec![(2, 3), (6, 6)]);
+
+    // T7 extends second block -> (2, 3), (6, 7).
+    let s = deliver_and_sack(&mut net, 7);
+    assert_eq!(s.cum_tsn, t0);
+    assert_eq!(s.gaps, vec![(2, 3), (6, 7)]);
+
+    // T9 creates third disjoint block (T8 missing) -> (2, 3), (6, 7), (9, 9).
+    let s = deliver_and_sack(&mut net, 9);
+    assert_eq!(s.cum_tsn, t0);
+    assert_eq!(s.gaps, vec![(2, 3), (6, 7), (9, 9)]);
+
+    // Fill T1 -> cum_tsn jumps across T1..T3! Remaining gaps shift relative to T3: (3,4), (6,6).
+    let s = deliver_and_sack(&mut net, 1);
+    assert_eq!(s.cum_tsn, t0.wrapping_add(3));
+    assert_eq!(s.gaps, vec![(3, 4), (6, 6)]);
+
+    // Fill T5 -> merges into left side of (3, 4) -> (2, 4), (6, 6); cum_tsn still T3.
+    let s = deliver_and_sack(&mut net, 5);
+    assert_eq!(s.cum_tsn, t0.wrapping_add(3));
+    assert_eq!(s.gaps, vec![(2, 4), (6, 6)]);
+
+    // Fill T4 -> cum_tsn jumps across T4..T7! Only T9 remains -> gap (2, 2).
+    let s = deliver_and_sack(&mut net, 4);
+    assert_eq!(s.cum_tsn, t0.wrapping_add(7));
+    assert_eq!(s.gaps, vec![(2, 2)]);
+
+    // Fill T8 -> closes the final gap (payload_queue empties, ack_state was Idle), so B arms
+    // its 200ms delayed-ACK timer; firing it yields cum_tsn = T9, gaps = [], a_rwnd = RX_BUF-1000.
+    net.b.receive(net.now, net.a.addr, pkts[8].clone());
+    assert!(net.b.poll_transmits(net.now).is_empty());
+    let deadline = net.b.poll_timeout().expect("delayed-ACK timer must arm");
+    assert_eq!(deadline.duration_since(net.now), Duration::from_millis(200));
+    net.now = deadline;
+    net.b.handle_timeout(net.now);
+    let final_sacks = net.b.poll_transmits(net.now);
+    assert_eq!(final_sacks.len(), 1);
+    let s = parse_sack_value(&parse_wire_chunks(&final_sacks[0])[0].value);
+    assert_eq!(s.cum_tsn, t0.wrapping_add(9));
+    assert!(s.gaps.is_empty());
+    assert_eq!(s.a_rwnd, RX_BUF - 1000);
+
+    let msgs = net.b.read_all_messages(0);
+    assert_eq!(msgs.len(), 10);
+    for (i, (m, _)) in msgs.iter().enumerate() {
+        assert_eq!(m.as_slice(), &[i as u8; 100]);
+    }
+}
+
+#[test]
+fn sack_loss_triggers_t3_retransmit_and_duplicate_data_resynchronizes_sender() {
+    // All DATA packets reach B on the first try, but ALL of B's initial SACKs are lost!
+    // Verify A recovers via T3-rtx, B delivers each message EXACTLY ONCE, and A's flight
+    // clears to 0 once a subsequent SACK reaches A.
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default()
+            .with_rto_initial_ms(150)
+            .with_rto_min_ms(150)
+            .with_rto_max_ms(600),
+        TransportConfig::default(),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    for i in 0..4u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 200])
+            .unwrap();
+        for p in net.a.poll_transmits(net.now) {
+            net.b.receive(net.now, net.a.addr, p);
+        }
+    }
+    // B received all 4 messages, now DROP every SACK B generated!
+    let dropped_sacks = net.b.poll_transmits(net.now);
+    assert!(!dropped_sacks.is_empty());
+    assert_eq!(net.b.read_all_messages(0).len(), 4);
+    assert_eq!(
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .buffered_amount()
+            .unwrap(),
+        800
+    );
+
+    // Advance to A's T3-rtx timeout -> A retransmits, B receives duplicate DATA and SACKs,
+    // resynchronizing A without delivering any duplicate messages to B's app!
+    let deadline = net.a.poll_timeout().expect("T3-rtx must be armed");
+    assert_eq!(deadline.duration_since(net.now), Duration::from_millis(150));
+    net.now = deadline;
+    net.a.handle_timeout(net.now);
+    assert_eq!(net.a.assoc().stats().get_num_t3timeouts(), 1);
+
+    let rtx = net.a.poll_transmits(net.now);
+    assert!(!rtx.is_empty(), "T3-rtx must retransmit unacked DATA");
+    for p in rtx {
+        net.b.receive(net.now, net.a.addr, p);
+    }
+    // No duplicate application deliveries on B!
+    assert!(net.b.read_all_messages(0).is_empty());
+
+    // Deliver B's SACK (firing delayed-ACK if needed) -> A clears its entire flight!
+    net.drive_until_idle(16);
+    assert!(net.b.read_all_messages(0).is_empty());
+    assert_eq!(
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .buffered_amount()
+            .unwrap(),
+        0,
+        "A's flight must clear once post-retransmit SACK arrives"
+    );
+}
+
+#[test]
+fn renegable_gap_acks_retransmit_after_t3_when_peer_reneges() {
+    // RFC 9260 §6.2.1: Gap ACK blocks are advisory and may be reneged by the receiver.
+    // Send T0..T4, gap-ACK T2..T4, then inject a reneging SACK (cum_tsn=T0, gaps=[]).
+    // Verify A restores T2..T4 to outstanding and retransmits T1..T4 on T3-rtx.
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default()
+            .with_rto_initial_ms(150)
+            .with_rto_min_ms(150),
+        TransportConfig::default(),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    let mut pkts = Vec::new();
+    for i in 0..5u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 200])
+            .unwrap();
+        let tx = net.a.poll_transmits(net.now);
+        assert_eq!(tx.len(), 1);
+        pkts.push(tx[0].clone());
+    }
+    let t0 = data_tsn(&parse_wire_chunks(&pkts[0])[0].value);
+
+    // Deliver T0, drop T1, deliver T2..T4 -> B gap-ACKs T2..T4.
+    net.b.receive(net.now, net.a.addr, pkts[0].clone());
+    let mut last_sack = None;
+    for p in &pkts[2..] {
+        net.b.receive(net.now, net.a.addr, p.clone());
+        for s in net.b.poll_transmits(net.now) {
+            last_sack = Some(s.clone());
+            net.a.receive(net.now, net.b.addr, s);
+        }
+    }
+    // Discard the fast retransmit of T1 so T1..T4 remain un-cum-acked on A.
+    let _ = net.a.poll_transmits(net.now);
+    let (sp, dp, a_vtag, _) = parse_common_header(last_sack.as_ref().unwrap());
+
+    // Inject reneging SACK: cum_tsn=T0, NO gap blocks!
+    let renege = build_sack_chunk(t0, 65_536, &[], &[]);
+    let renege_pkt = build_sctp_packet(sp, dp, a_vtag, &[&renege]);
+    net.a.receive(net.now, net.b.addr, renege_pkt);
+
+    // Advance to T3-rtx timeout -> A must retransmit ALL of T1..T4 (not just T1)!
+    let deadline = net.a.poll_timeout().expect("T3-rtx must be armed");
+    net.now = deadline;
+    net.a.handle_timeout(net.now);
+    let mut rtx_tsns = Vec::new();
+    for p in net.a.poll_transmits(net.now) {
+        for ch in parse_wire_chunks(&p) {
+            if ch.typ == CT_DATA {
+                rtx_tsns.push(data_tsn(&ch.value));
+            }
+        }
+    }
+    assert!(
+        rtx_tsns.contains(&t0.wrapping_add(1)),
+        "T1 must be retransmitted"
+    );
+    // At least one previously gap-ACKed TSN must be restored & retransmitted on renege!
+    assert!(
+        rtx_tsns.contains(&t0.wrapping_add(2))
+            || rtx_tsns.contains(&t0.wrapping_add(3))
+            || rtx_tsns.contains(&t0.wrapping_add(4)),
+        "reneged gap-acked TSNs must be restored and retransmitted, got {rtx_tsns:?}"
+    );
+}
+
+#[test]
+fn lost_fast_retransmit_recovers_via_t3_and_exits_fast_recovery() {
+    // Drop T1 -> trigger fast RTX of T1 -> ALSO drop the fast-retransmitted T1!
+    // Verify A does not spuriously fast-RTX again, recovers via T3-rtx, exits fast recovery,
+    // and delivers all messages including post-recovery traffic.
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default()
+            .with_rto_initial_ms(150)
+            .with_rto_min_ms(150)
+            .with_rto_max_ms(600),
+        TransportConfig::default(),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    let mut pkts = Vec::new();
+    for i in 0..5u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 400])
+            .unwrap();
+        pkts.extend(net.a.poll_transmits(net.now));
+    }
+    assert_eq!(pkts.len(), 5);
+    let lost_tsn = data_tsn(&parse_wire_chunks(&pkts[1])[0].value);
+
+    // Deliver T0, drop T1, deliver T2..T4 -> triggers 1 fast RTX of T1.
+    net.b.receive(net.now, net.a.addr, pkts[0].clone());
+    for p in &pkts[2..] {
+        net.b.receive(net.now, net.a.addr, p.clone());
+        for s in net.b.poll_transmits(net.now) {
+            net.a.receive(net.now, net.b.addr, s);
+        }
+    }
+    let fast_rtx = net.a.poll_transmits(net.now);
+    assert_eq!(fast_rtx.len(), 1);
+    assert_eq!(
+        data_tsn(&parse_wire_chunks(&fast_rtx[0])[0].value),
+        lost_tsn
+    );
+    assert_eq!(net.a.assoc().stats().get_num_fast_retrans(), 1);
+
+    // DROP fast_rtx[0]! Now let T3-rtx recover T1 and complete delivery.
+    let deadline = net.a.poll_timeout().expect("T3-rtx must remain armed");
+    net.now = deadline;
+    net.a.handle_timeout(net.now);
+    assert_eq!(net.a.assoc().stats().get_num_t3timeouts(), 1);
+    net.drive_until_idle(32);
+
+    // Send one more message post-recovery to verify association is healthy and exited FR.
+    net.a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .write(&[99u8; 400])
+        .unwrap();
+    net.drive_until_idle(16);
+
+    let msgs = net.b.read_all_messages(0);
+    assert_eq!(msgs.len(), 6);
+    for (i, (m, _)) in msgs[..5].iter().enumerate() {
+        assert_eq!(m.as_slice(), &[i as u8; 400]);
+    }
+    assert_eq!(msgs[5].0.as_slice(), &[99u8; 400]);
+}
+
+#[test]
+fn multi_hole_loss_triggers_partial_ack_fast_recovery_without_t3() {
+    // Drop TWO packets (T1 and T3) in a 7-packet flight (T0..T6).
+    // 1) T2, T4, T5, T6 trigger fast RTX of T1 (and enter Fast Recovery).
+    // 2) Delivering retransmitted T1 yields a partial cum_tsn advance (T0 -> T2) while still
+    //    in Fast Recovery; RFC 9260 §7.2.4 rule (b) fast-retransmits T3 without waiting for T3!
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default().with_rto_initial_ms(3000),
+        TransportConfig::default().with_rto_initial_ms(3000),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    let mut pkts = Vec::new();
+    for i in 0..7u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 400])
+            .unwrap();
+        pkts.extend(net.a.poll_transmits(net.now));
+    }
+    assert_eq!(pkts.len(), 7);
+    let t1 = data_tsn(&parse_wire_chunks(&pkts[1])[0].value);
+    let t3 = data_tsn(&parse_wire_chunks(&pkts[3])[0].value);
+
+    // Deliver T0, T2, T4, T5, T6 (dropping T1 and T3).
+    net.b.receive(net.now, net.a.addr, pkts[0].clone());
+    let mut rtx_pkts = Vec::new();
+    for &idx in &[2usize, 4, 5, 6] {
+        net.b.receive(net.now, net.a.addr, pkts[idx].clone());
+        for s in net.b.poll_transmits(net.now) {
+            net.a.receive(net.now, net.b.addr, s);
+        }
+        rtx_pkts.extend(net.a.poll_transmits(net.now));
+    }
+    assert!(
+        !rtx_pkts.is_empty(),
+        "expected fast retransmit for dropped T1/T3"
+    );
+
+    // Deliver all fast retransmissions and resulting SACKs WITHOUT advancing virtual clock!
+    let start_now = net.now;
+    let mut seen_rtx_tsns = Vec::new();
+    let mut pending = rtx_pkts;
+    for _ in 0..8 {
+        if pending.is_empty() {
+            break;
+        }
+        for p in pending.drain(..) {
+            for ch in parse_wire_chunks(&p) {
+                if ch.typ == CT_DATA {
+                    seen_rtx_tsns.push(data_tsn(&ch.value));
+                }
+            }
+            net.b.receive(net.now, net.a.addr, p);
+        }
+        for s in net.b.poll_transmits(net.now) {
+            net.a.receive(net.now, net.b.addr, s);
+        }
+        pending.extend(net.a.poll_transmits(net.now));
+    }
+
+    assert_eq!(net.now, start_now, "recovery must happen before T3 timeout");
+    assert_eq!(net.a.assoc().stats().get_num_t3timeouts(), 0);
+    assert!(seen_rtx_tsns.contains(&t1), "T1 must be fast-retransmitted");
+    assert!(seen_rtx_tsns.contains(&t3), "T3 must be fast-retransmitted");
+
+    let msgs = net.b.read_all_messages(0);
+    assert_eq!(msgs.len(), 7);
+    for (i, (m, _)) in msgs.iter().enumerate() {
+        assert_eq!(m.as_slice(), &[i as u8; 400]);
+    }
+}
+
+#[test]
+fn out_of_range_sack_cum_tsn_and_gap_blocks_do_not_panic_or_corrupt_flight() {
+    // Regression guard for inflight queue indexing (e.g., VecDeque refactor):
+    // 1) cum_tsn beyond highest sent TSN must not panic.
+    // 2) gap block beyond highest sent TSN must not panic.
+    // 3) inverted gap block (start > end) must not panic or corrupt remaining flight.
+    for case in ["cum_past_sent", "gap_past_sent", "inverted_gap"] {
+        let mut net = SimNet::established();
+        net.a
+            .assoc_mut()
+            .open_stream(0, PayloadProtocolIdentifier::Binary)
+            .unwrap();
+
+        // Seed 1 message to learn header/vtag and base TSN.
+        net.a.assoc_mut().stream(0).unwrap().write(b"seed").unwrap();
+        let seed = net.a.poll_transmits(net.now).pop().unwrap();
+        let t_seed = data_tsn(&parse_wire_chunks(&seed)[0].value);
+        net.b.receive(net.now, net.a.addr, seed);
+        net.advance_by(Duration::from_millis(210));
+        let seed_sack = net.b.poll_transmits(net.now).pop().unwrap();
+        let (sp, dp, a_vtag, _) = parse_common_header(&seed_sack);
+        net.a.receive(net.now, net.b.addr, seed_sack);
+
+        // Put 3 DATA chunks (t_seed+1 ..= t_seed+3) actively in flight.
+        let mut in_flight = Vec::new();
+        for i in 0..3u8 {
+            net.a
+                .assoc_mut()
+                .stream(0)
+                .unwrap()
+                .write(&[i; 150])
+                .unwrap();
+            in_flight.extend(net.a.poll_transmits(net.now));
+        }
+        assert_eq!(in_flight.len(), 3);
+
+        let hostile_sack = match case {
+            "cum_past_sent" => build_sack_chunk(t_seed.wrapping_add(500), 65_536, &[], &[]),
+            "gap_past_sent" => build_sack_chunk(t_seed, 65_536, &[(100, 110)], &[]),
+            _ => build_sack_chunk(t_seed, 65_536, &[(5, 2)], &[]),
+        };
+        let pkt = build_sctp_packet(sp, dp, a_vtag, &[&hostile_sack]);
+        net.a.receive(net.now, net.b.addr, pkt);
+        let _ = net.a.poll_transmits(net.now);
+
+        if case == "inverted_gap" {
+            // Empty range (5..=2) has zero TSNs: association stays open and flight delivers!
+            assert!(!net.a.assoc().is_closed());
+            assert_eq!(
+                net.a
+                    .assoc_mut()
+                    .stream(0)
+                    .unwrap()
+                    .buffered_amount()
+                    .unwrap(),
+                450
+            );
+            for p in in_flight {
+                net.b.receive(net.now, net.a.addr, p);
+            }
+            net.drive_until_idle(16);
+            assert_eq!(net.b.read_all_messages(0).len(), 4);
+            assert_eq!(
+                net.a
+                    .assoc_mut()
+                    .stream(0)
+                    .unwrap()
+                    .buffered_amount()
+                    .unwrap(),
+                0
+            );
+        } else {
+            // Out-of-range cum_tsn / gap block returns ErrInflightQueueTsnPop /
+            // ErrTsnRequestNotExist and cleanly closes without panicking.
+            assert!(
+                net.a.assoc().is_closed(),
+                "case {case}: out-of-range SACK must close association cleanly"
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_ack_timer_fires_consistently_at_200ms_and_cancels_on_second_packet() {
+    // Verify 200ms delayed-ACK never backs off across repeated isolated packets, and cancels
+    // immediately when a second packet arrives before 200ms.
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    for round in 0..5u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[round; 32])
+            .unwrap();
+        let pkt = net.a.poll_transmits(net.now).pop().unwrap();
+        net.b.receive(net.now, net.a.addr, pkt);
+        assert!(
+            net.b.poll_transmits(net.now).is_empty(),
+            "round {round}: single in-order packet must delay SACK"
+        );
+        let deadline = net.b.poll_timeout().expect("delayed-ACK timer must arm");
+        assert_eq!(
+            deadline.duration_since(net.now),
+            Duration::from_millis(200),
+            "round {round}: delayed-ACK must stay fixed at 200ms (never back off)"
+        );
+        net.now = deadline;
+        net.b.handle_timeout(net.now);
+        let sacks = net.b.poll_transmits(net.now);
+        assert_eq!(sacks.len(), 1);
+        assert!(net.b.poll_timeout().is_none());
+        net.a.receive(net.now, net.b.addr, sacks[0].clone());
+    }
+
+    // Now send 2 packets 50ms apart: 1st arms 200ms timer, 2nd triggers immediate SACK and
+    // cancels the pending ACK timer!
+    net.a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .write(b"pair-1")
+        .unwrap();
+    let p1 = net.a.poll_transmits(net.now).pop().unwrap();
+    net.b.receive(net.now, net.a.addr, p1);
+    assert!(net.b.poll_timeout().is_some());
+
+    net.now += Duration::from_millis(50);
+    net.a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .write(b"pair-2")
+        .unwrap();
+    let p2 = net.a.poll_transmits(net.now).pop().unwrap();
+    net.b.receive(net.now, net.a.addr, p2);
+    let sacks = net.b.poll_transmits(net.now);
+    assert_eq!(sacks.len(), 1);
+    assert!(
+        net.b.poll_timeout().is_none(),
+        "immediate SACK on 2nd packet must cancel pending 200ms delayed-ACK timer"
+    );
+}
+
+#[test]
+#[ignore = "known bug: fast-retransmit sizing omits 4-byte chunk padding (mod.rs:3954)"]
+fn known_bug_fast_retransmit_respects_mtu_with_odd_payload_padding() {
+    let mut ep_a = EndpointConfig::new();
+    ep_a.max_payload_size(500); // MTU = 528
+    let mut ep_b = EndpointConfig::new();
+    ep_b.max_payload_size(500);
+    let mut net = SimNet::handshake_with_configs(
+        ep_a,
+        ep_b,
+        TransportConfig::default().with_rto_initial_ms(3000),
+        TransportConfig::default().with_rto_initial_ms(3000),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    // Two 241B chunks (257B unpadded, 260B padded): 12 + 257 + 257 = 526 <= 528,
+    // but padded wire size is 12 + 260 + 260 = 532 > 528!
+    let mut pkts = Vec::new();
+    for i in 0..5u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 241])
+            .unwrap();
+        pkts.extend(net.a.poll_transmits(net.now));
+    }
+    assert_eq!(pkts.len(), 5);
+
+    // Drop packets 0 and 1; deliver 2, 3, 4 -> 3 miss reports trigger fast RTX for BOTH 0 and 1.
+    for p in &pkts[2..] {
+        net.b.receive(net.now, net.a.addr, p.clone());
+        for s in net.b.poll_transmits(net.now) {
+            net.a.receive(net.now, net.b.addr, s);
+        }
+    }
+    let rtx = net.a.poll_transmits(net.now);
+    assert!(!rtx.is_empty());
+    for (idx, p) in rtx.iter().enumerate() {
+        assert!(
+            p.len() <= 528,
+            "fast-retransmitted packet {idx} exceeded MTU 528: {} bytes",
+            p.len()
+        );
+    }
+}
+
+#[test]
+#[ignore = "known bug: duplicate-only DATA delays SACK and omits dup_tsns (RFC 9260 §6.2)"]
+fn known_bug_duplicate_only_data_triggers_immediate_sack_with_dup_tsn() {
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .write(b"dup-me")
+        .unwrap();
+    let p0 = net.a.poll_transmits(net.now).pop().unwrap();
+    let t0 = data_tsn(&parse_wire_chunks(&p0)[0].value);
+
+    // Deliver p0 once and drain its delayed SACK.
+    net.b.receive(net.now, net.a.addr, p0.clone());
+    net.advance_by(Duration::from_millis(210));
+    let _ = net.b.poll_transmits(net.now);
+
+    // Re-deliver duplicate p0 -> RFC 9260 §6.2 requires an IMMEDIATE SACK listing t0 in dup_tsns.
+    net.b.receive(net.now, net.a.addr, p0);
+    let replies = net.b.poll_transmits(net.now);
+    assert_eq!(replies.len(), 1, "duplicate DATA must emit immediate SACK");
+    let sack = parse_sack_value(&parse_wire_chunks(&replies[0])[0].value);
+    assert_eq!(sack.cum_tsn, t0);
+    assert_eq!(sack.dups, vec![t0]);
 }

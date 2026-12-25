@@ -109,8 +109,13 @@ fn fragmented_four_chunk_message_all_24_permutations_ordered_and_unordered() {
                 .set_reliability_params(unordered, ReliabilityType::Reliable, 0)
                 .unwrap();
 
-            // 900 bytes with max_payload_size=256 => 4 fragments (256, 256, 256, 132)
-            let expected: Vec<u8> = (0..900).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+            // 900 bytes with max_payload_size=256 => 4 fragments (256, 256, 256, 132).
+            // Mix the fragment index into every byte so all 4 fragments are distinct!
+            let expected: Vec<u8> = (0..900)
+                .map(|i| (((i * 73) ^ ((i / 256) * 53 + 11)) & 0xff) as u8)
+                .collect();
+            assert_ne!(&expected[0..256], &expected[256..512]);
+            assert_ne!(&expected[256..512], &expected[512..768]);
             net.a
                 .assoc_mut()
                 .stream(2)
@@ -119,6 +124,23 @@ fn fragmented_four_chunk_message_all_24_permutations_ordered_and_unordered() {
                 .unwrap();
             let pkts = net.a.poll_transmits(net.now);
             assert_eq!(pkts.len(), 4, "expected 4 fragment packets");
+
+            // Verify exact B/E/U flags and consecutive TSNs across the 4 fragments.
+            let u_bit = if unordered { 0x04 } else { 0x00 };
+            let expected_flags = [0x02 | u_bit, u_bit, u_bit, 0x01 | u_bit];
+            let mut base_tsn: Option<u32> = None;
+            for (i, pkt) in pkts.iter().enumerate() {
+                let chs = parse_wire_chunks(pkt);
+                assert_eq!(chs.len(), 1);
+                assert_eq!(chs[0].typ, CT_DATA);
+                assert_eq!(chs[0].flags & 0x07, expected_flags[i]);
+                let tsn = data_tsn(&chs[0].value);
+                if let Some(t0) = base_tsn {
+                    assert_eq!(tsn, t0.wrapping_add(i as u32));
+                } else {
+                    base_tsn = Some(tsn);
+                }
+            }
 
             // Deliver fragments in permutation order: nothing readable until the 4th arrives!
             for (step, &p_idx) in perm.iter().enumerate() {
@@ -153,10 +175,13 @@ fn interleaved_two_stream_six_fragments_all_720_permutations() {
     let mut ep_b = EndpointConfig::new();
     ep_b.max_payload_size(200);
 
-    // Pre-capture the 6 wire packets once from a clean SNAP setup using fixed payload sizes,
-    // then replay all 720 permutations against fresh SNAP peers.
-    let msg1: Vec<u8> = (0..410).map(|i| (i & 0xff) as u8).collect();
-    let msg2: Vec<u8> = (0..410).map(|i| ((i ^ 0xA5) & 0xff) as u8).collect();
+    // Distinct bytes across every 200-byte fragment boundary.
+    let msg1: Vec<u8> = (0..410)
+        .map(|i| (((i * 19) ^ ((i / 200) * 67 + 3)) & 0xff) as u8)
+        .collect();
+    let msg2: Vec<u8> = (0..410)
+        .map(|i| (((i * 29) ^ ((i / 200) * 89 + 0xA5)) & 0xff) as u8)
+        .collect();
 
     let mut perm = [0usize, 1, 2, 3, 4, 5];
     let mut checked = 0usize;
@@ -181,19 +206,15 @@ fn interleaved_two_stream_six_fragments_all_720_permutations() {
         pkts.extend(net.a.poll_transmits(net.now));
         assert_eq!(pkts.len(), 6);
 
-        let mut got1 = None;
-        let mut got2 = None;
+        let mut got1 = Vec::new();
+        let mut got2 = Vec::new();
         for &idx in &perm {
             net.b.receive(net.now, net.a.addr, pkts[idx].clone());
-            if let Some((d, _)) = net.b.read_all_messages(1).into_iter().next() {
-                assert!(got1.replace(d).is_none());
-            }
-            if let Some((d, _)) = net.b.read_all_messages(2).into_iter().next() {
-                assert!(got2.replace(d).is_none());
-            }
+            got1.extend(net.b.read_all_messages(1).into_iter().map(|(d, _)| d));
+            got2.extend(net.b.read_all_messages(2).into_iter().map(|(d, _)| d));
         }
-        assert_eq!(got1.as_deref(), Some(msg1.as_slice()), "perm {perm:?}");
-        assert_eq!(got2.as_deref(), Some(msg2.as_slice()), "perm {perm:?}");
+        assert_eq!(got1, vec![msg1.clone()], "stream 1 mismatch perm {perm:?}");
+        assert_eq!(got2, vec![msg2.clone()], "stream 2 mismatch perm {perm:?}");
         checked += 1;
 
         if !next_permutation(&mut perm) {
@@ -727,4 +748,121 @@ fn data_channel_stats_accuracy_and_final_snapshot_on_association_close() {
         .collect();
     assert_eq!(finals.len(), 1);
     assert_eq!(finals[0], tx_stats);
+}
+
+#[test]
+fn receive_window_credit_returns_to_full_buffer_after_mixed_reads() {
+    // Regression guard against RX receive-buffer credit leaks across in-order single chunks,
+    // out-of-order chunks, fragmented messages, and unordered messages.
+    const RX_BUF: u32 = 32_768;
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default(),
+        TransportConfig::default().with_max_receive_buffer_size(RX_BUF),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+    net.a
+        .assoc_mut()
+        .open_stream(1, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .set_reliability_params(true, ReliabilityType::Reliable, 0)
+        .unwrap();
+
+    // Mix: in-order small, large fragmented (3600B), unordered small, unordered fragmented (3600B).
+    net.a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .write(&[1u8; 500])
+        .unwrap();
+    net.a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .write(&[2u8; 3600])
+        .unwrap();
+    net.a
+        .assoc_mut()
+        .stream(1)
+        .unwrap()
+        .write(&[3u8; 400])
+        .unwrap();
+    net.a
+        .assoc_mut()
+        .stream(1)
+        .unwrap()
+        .write(&[4u8; 3600])
+        .unwrap();
+
+    // Deliver reversed so out-of-order reassembly is also exercised, then read all messages.
+    net.gather();
+    let mut pkts: Vec<_> = net.a_to_b.drain(..).collect();
+    pkts.reverse();
+    for p in pkts {
+        net.b.receive(net.now, net.a.addr, p);
+    }
+    net.drive_until_idle(32);
+
+    assert_eq!(net.b.read_all_messages(0).len(), 2);
+    assert_eq!(net.b.read_all_messages(1).len(), 2);
+
+    // Send 2 tiny messages (triggers immediate SACK on 2nd) and read them; then send 2 more
+    // so B's SACK reflects the post-read a_rwnd, verifying exact full RX_BUF restoration.
+    net.a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .write(b"probe-a")
+        .unwrap();
+    let pa = net.a.poll_transmits(net.now);
+    assert_eq!(pa.len(), 1);
+    net.b.receive(net.now, net.a.addr, pa[0].clone());
+    assert_eq!(net.b.read_all_messages(0).len(), 1);
+
+    net.a
+        .assoc_mut()
+        .stream(0)
+        .unwrap()
+        .write(b"probe-b")
+        .unwrap();
+    let pb = net.a.poll_transmits(net.now);
+    assert_eq!(pb.len(), 1);
+    net.b.receive(net.now, net.a.addr, pb[0].clone());
+    let sacks = net.b.poll_transmits(net.now);
+    let sack = sacks
+        .iter()
+        .flat_map(|p| parse_wire_chunks(p))
+        .find(|c| c.typ == CT_SACK)
+        .map(|c| parse_sack_value(&c.value))
+        .expect("expected immediate SACK on 2nd probe");
+    // Only the unread 7-byte "probe-b" may occupy the receive buffer!
+    assert_eq!(
+        sack.a_rwnd,
+        RX_BUF - 7,
+        "receive window leaked credit: expected {}, got {}",
+        RX_BUF - 7,
+        sack.a_rwnd
+    );
+    assert_eq!(net.b.read_all_messages(0).len(), 1);
+    // Drain one more delayed-ACK SACK after reading probe-b -> exact RX_BUF!
+    net.a.assoc_mut().stream(0).unwrap().write(b"z").unwrap();
+    let pz = net.a.poll_transmits(net.now);
+    net.b.receive(net.now, net.a.addr, pz[0].clone());
+    assert_eq!(net.b.read_all_messages(0).len(), 1);
+    net.advance_by(std::time::Duration::from_millis(210));
+    let final_sacks = net.b.poll_transmits(net.now);
+    let final_sack = final_sacks
+        .iter()
+        .flat_map(|p| parse_wire_chunks(p))
+        .find(|c| c.typ == CT_SACK)
+        .map(|c| parse_sack_value(&c.value))
+        .expect("expected final SACK after reading all messages");
+    assert_eq!(
+        final_sack.a_rwnd, RX_BUF,
+        "a_rwnd must return to exact full RX_BUF after all reads"
+    );
 }

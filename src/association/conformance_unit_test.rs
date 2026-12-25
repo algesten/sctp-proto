@@ -1,9 +1,26 @@
-use super::timer::{RtoManager, Timer, TimerTable};
-use crate::chunk::chunk_payload_data::{ChunkPayloadData, PayloadProtocolIdentifier};
+use super::Association;
+use super::AssociationState;
+use super::timer::RtoManager;
+use super::timer::Timer;
+use super::timer::TimerTable;
+use crate::ClientConfig;
+use crate::DatagramEvent;
+use crate::Endpoint;
+use crate::EndpointConfig;
+use crate::Payload;
+use crate::ServerConfig;
+use crate::TransportConfig;
+use crate::chunk::chunk_payload_data::ChunkPayloadData;
+use crate::chunk::chunk_payload_data::PayloadProtocolIdentifier;
+use crate::chunk::chunk_selective_ack::ChunkSelectiveAck;
+use crate::chunk::chunk_selective_ack::GapAckBlock;
+use crate::generate_snap_token;
 use crate::queue::pending_queue::PendingQueue;
 use crate::queue::reassembly_queue::ReassemblyQueue;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bytes::Bytes;
+use core::net::SocketAddr;
 use core::time::Duration;
 use std::time::Instant;
 
@@ -74,30 +91,53 @@ fn timer_table_backoff_overflow_guard_suppress_and_next_timeout() {
 
     // suppress_error_count exempts one expiry from incrementing retrans / triggering failure
     tt.suppress_error_count(Timer::T1Init);
-    let (exp, fail, n) = tt.is_expired(Timer::T1Init, base + Duration::from_millis(3000));
+    tt.start(Timer::T1Init, base + Duration::from_millis(3000), 1000);
+    let d_sup = tt.get(Timer::T1Init).unwrap();
+    let (exp, fail, n) = tt.is_expired(Timer::T1Init, d_sup);
     assert_eq!((exp, fail, n), (true, false, 2));
 
-    // Next expiry increments to 3 > max(2) -> failure = true
-    let (exp, fail, n) = tt.is_expired(Timer::T1Init, base + Duration::from_millis(3000));
+    // Re-arming and expiring next increments to 3 > max(2) -> failure = true
+    tt.start(Timer::T1Init, d_sup, 1000);
+    let d_fail = tt.get(Timer::T1Init).unwrap();
+    let (exp, fail, n) = tt.is_expired(Timer::T1Init, d_fail);
     assert_eq!((exp, fail, n), (true, true, 3));
 
-    // T3RTX has max_retrans = None (unlimited); test >31 shifts don't overflow
+    // T3RTX has max_retrans = None (unlimited); test 70 expiries (past u64 shift overflow!)
+    // and assert exact doubling capped at rto_max = 60_000ms on every single step.
     let mut t = base;
-    for _ in 0..40 {
+    for n_rto in 0..70u32 {
         tt.start(Timer::T3RTX, t, 1000);
         let dl = tt.get(Timer::T3RTX).unwrap();
-        assert!(dl.duration_since(t) <= Duration::from_millis(60_000));
-        let (exp, fail, _) = tt.is_expired(Timer::T3RTX, dl);
-        assert!(exp && !fail);
+        let expected_ms = core::cmp::min(1000u64 << core::cmp::min(n_rto, 6), 60_000);
+        assert_eq!(
+            dl.duration_since(t),
+            Duration::from_millis(expected_ms),
+            "T3RTX backoff mismatch at retry {n_rto}"
+        );
+        let (exp, fail, n) = tt.is_expired(Timer::T3RTX, dl);
+        assert_eq!((exp, fail, n), (true, false, (n_rto + 1) as usize));
         t = dl;
     }
 
-    // Ack timer never exponentially backs off
-    tt.start(Timer::Ack, base, 200);
-    assert_eq!(tt.get(Timer::Ack), Some(base + Duration::from_millis(200)));
+    // Ack timer never exponentially backs off across repeated expiries & restarts
+    let mut t_ack = base;
+    for round in 0..5 {
+        tt.start(Timer::Ack, t_ack, 200);
+        let dl = tt.get(Timer::Ack).unwrap();
+        assert_eq!(
+            dl.duration_since(t_ack),
+            Duration::from_millis(200),
+            "Ack timer must stay fixed at 200ms on round {round}"
+        );
+        let (exp, fail, _) = tt.is_expired(Timer::Ack, dl);
+        assert!(exp && !fail);
+        t_ack = dl;
+    }
+
     // next_timeout returns earliest across all running timers
     tt.stop(Timer::T1Init);
     tt.stop(Timer::T3RTX);
+    tt.start(Timer::Ack, base, 200);
     tt.start(Timer::T2Shutdown, base, 500);
     assert_eq!(tt.next_timeout(), Some(base + Duration::from_millis(200)));
 }
@@ -209,4 +249,226 @@ fn pending_queue_unordered_priority_respects_selected_ordered_fragments_and_ssn_
     assert_eq!(c4.stream_sequence_number, u16::MAX);
     assert!(pq.is_empty());
     assert_eq!(pq.get_num_bytes(), 0);
+}
+
+#[test]
+fn congestion_control_fast_recovery_halving_t3_rto_reset_and_congestion_avoidance() {
+    let now = Instant::now();
+    let mtu = 1228u32;
+
+    // Part 1: Fast Recovery halves cwnd/ssthresh (20*MTU -> 10*MTU), then T3 RTO halves again
+    // (10*MTU -> ssthresh=5*MTU, cwnd=1*MTU).
+    let mut a = Association {
+        state: AssociationState::Established,
+        mtu,
+        cwnd: 20 * mtu,
+        ssthresh: 1024 * 1024,
+        rwnd: 1024 * 1024,
+        my_next_tsn: 101,
+        cumulative_tsn_ack_point: 100,
+        ..Default::default()
+    };
+    for ssn in 0..5u16 {
+        a.outbound_queue.push(vec![ChunkPayloadData {
+            stream_identifier: 0,
+            stream_sequence_number: ssn,
+            beginning_fragment: true,
+            ending_fragment: true,
+            user_data: Bytes::from(vec![0xAA; 1000]),
+            ..Default::default()
+        }]);
+        a.outbound_queue.send_next(&mut a.my_next_tsn, now).unwrap();
+    }
+    // Keep one chunk pending so congestion window logic considers the sender non-app-limited.
+    a.outbound_queue.push(vec![ChunkPayloadData {
+        stream_identifier: 0,
+        stream_sequence_number: 5,
+        beginning_fragment: true,
+        ending_fragment: true,
+        user_data: Bytes::from(vec![0xBB; 1000]),
+        ..Default::default()
+    }]);
+
+    // 3 successive gap SACKs reporting TSN 101 missing as 102, 103, 104 arrive:
+    for end in 2..=4u16 {
+        let sack = ChunkSelectiveAck {
+            cumulative_tsn_ack: 100,
+            advertised_receiver_window_credit: 1024 * 1024,
+            gap_ack_blocks: vec![GapAckBlock { start: 2, end }],
+            duplicate_tsn: vec![],
+        };
+        a.handle_sack(&sack, now).unwrap();
+        if end < 4 {
+            assert!(!a.in_fast_recovery, "FR must not trigger before 3rd miss");
+            assert_eq!(a.cwnd, 20 * mtu);
+        }
+    }
+    assert!(a.in_fast_recovery, "3rd miss must enter Fast Recovery");
+    assert_eq!(a.ssthresh, 10 * mtu);
+    assert_eq!(a.cwnd, 10 * mtu);
+    assert_eq!(a.partial_bytes_acked, 0);
+
+    // T3-rtx timeout halves ssthresh again (10*MTU -> 5*MTU) and resets cwnd to 1*MTU.
+    a.on_retransmission_timeout(Timer::T3RTX, 1);
+    assert_eq!(a.ssthresh, 5 * mtu);
+    assert_eq!(a.cwnd, mtu);
+
+    // Part 2: Congestion Avoidance (cwnd > ssthresh, pending DATA present).
+    // cwnd = 5*MTU = 6140, ssthresh = 4*MTU = 4912.
+    let mut ca = Association {
+        state: AssociationState::Established,
+        mtu,
+        cwnd: 5 * mtu,
+        ssthresh: 4 * mtu,
+        rwnd: 1024 * 1024,
+        my_next_tsn: 201,
+        cumulative_tsn_ack_point: 200,
+        ..Default::default()
+    };
+    // 7 inflight chunks of 1000B each (TSN 201..=207) + 1 pending chunk.
+    for ssn in 0..7u16 {
+        ca.outbound_queue.push(vec![ChunkPayloadData {
+            stream_identifier: 0,
+            stream_sequence_number: ssn,
+            beginning_fragment: true,
+            ending_fragment: true,
+            user_data: Bytes::from(vec![0xCC; 1000]),
+            ..Default::default()
+        }]);
+        ca.outbound_queue
+            .send_next(&mut ca.my_next_tsn, now)
+            .unwrap();
+    }
+    ca.outbound_queue.push(vec![ChunkPayloadData {
+        stream_identifier: 0,
+        stream_sequence_number: 7,
+        beginning_fragment: true,
+        ending_fragment: true,
+        user_data: Bytes::from(vec![0xDD; 1000]),
+        ..Default::default()
+    }]);
+
+    // SACK acking 6000B (< cwnd = 6140): partial_bytes_acked == 6000, cwnd MUST NOT grow yet!
+    let sack1 = ChunkSelectiveAck {
+        cumulative_tsn_ack: 206,
+        advertised_receiver_window_credit: 1024 * 1024,
+        gap_ack_blocks: vec![],
+        duplicate_tsn: vec![],
+    };
+    ca.handle_sack(&sack1, now).unwrap();
+    assert_eq!(ca.cwnd, 5 * mtu, "CA must not grow cwnd below 1 full cwnd");
+    assert_eq!(ca.partial_bytes_acked, 6000);
+
+    // Next SACK acking 1000B -> total 7000 >= 6140: cwnd grows by EXACTLY 1 MTU,
+    // and residual partial_bytes_acked == 7000 - 6140 = 860!
+    let sack2 = ChunkSelectiveAck {
+        cumulative_tsn_ack: 207,
+        advertised_receiver_window_credit: 1024 * 1024,
+        gap_ack_blocks: vec![],
+        duplicate_tsn: vec![],
+    };
+    ca.handle_sack(&sack2, now).unwrap();
+    assert_eq!(
+        ca.cwnd,
+        6 * mtu,
+        "CA must grow cwnd by exactly 1 MTU at threshold"
+    );
+    assert_eq!(
+        ca.partial_bytes_acked,
+        7000 - 5 * mtu,
+        "CA must preserve exact residual partial_bytes_acked"
+    );
+}
+
+#[test]
+fn ssn_u16_wraparound_association_wire_reordering_and_duplication() {
+    // Fast (<1ms) end-to-end wire SSN wraparound test seeding both endpoints at u16::MAX - 2
+    // and sending 8 real wire messages across 65533..=65535 -> 0..=4 with reordering + dups.
+    let now = Instant::now();
+    let addr_a: SocketAddr = "127.0.0.1:6100".parse().unwrap();
+    let addr_b: SocketAddr = "127.0.0.1:6101".parse().unwrap();
+    let tc = Arc::new(TransportConfig::default());
+    let tok_a = generate_snap_token(&tc).unwrap();
+    let tok_b = generate_snap_token(&tc).unwrap();
+
+    let mut ep_a = Endpoint::new(Arc::new(EndpointConfig::new()), None);
+    let mut ep_b = Endpoint::new(
+        Arc::new(EndpointConfig::new()),
+        Some(Arc::new(ServerConfig::new())),
+    );
+    let mut cc_a = ClientConfig::new().with_snap(tok_a.clone(), tok_b.clone());
+    cc_a.transport = Arc::clone(&tc);
+    let mut cc_b = ClientConfig::new().with_snap(tok_b, tok_a);
+    cc_b.transport = Arc::clone(&tc);
+
+    let (_, mut assoc_a) = ep_a.connect(now, cc_a, addr_b).unwrap();
+    let (_, mut assoc_b) = ep_b.connect(now, cc_b, addr_a).unwrap();
+
+    assoc_a
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+    assoc_b
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+
+    // Seed outgoing sequence_number and receiver next_ssn right before u16::MAX wrap.
+    let start_ssn = u16::MAX - 2;
+    assoc_a.streams.get_mut(&0).unwrap().sequence_number = start_ssn;
+    assoc_b
+        .streams
+        .get_mut(&0)
+        .unwrap()
+        .reassembly_queue
+        .next_ssn = start_ssn;
+
+    // Emit 8 separate wire packets covering SSNs [65533, 65534, 65535, 0, 1, 2, 3, 4].
+    let mut pkts = Vec::new();
+    for i in 0..8u16 {
+        let msg = [i as u8; 40];
+        assoc_a.stream(0).unwrap().write(&msg).unwrap();
+        let t = assoc_a.poll_transmit(now).unwrap();
+        let Payload::RawEncode(raws) = t.payload else {
+            panic!("expected RawEncode");
+        };
+        assert_eq!(raws.len(), 1);
+        // Verify exact encoded SSN on wire (common hdr 12B + chunk hdr 4B + TSN 4B + sid 2B)
+        let wire_ssn = u16::from_be_bytes([raws[0][22], raws[0][23]]);
+        assert_eq!(wire_ssn, start_ssn.wrapping_add(i));
+        pkts.push(raws[0].clone());
+    }
+
+    // Deliver reordered + with duplicates across the u16::MAX -> 0 boundary!
+    for &idx in &[3usize, 5, 2, 3, 1, 7, 6, 4, 2, 0, 0] {
+        let (_, DatagramEvent::AssociationEvent(ae)) = ep_b
+            .handle(now, addr_a, None, None, pkts[idx].clone())
+            .unwrap()
+        else {
+            panic!("expected AssociationEvent");
+        };
+        assoc_b.handle_event(ae);
+    }
+
+    let mut received = Vec::new();
+    while let Ok(Some(chunks)) = assoc_b.stream(0).unwrap().read_sctp() {
+        let mut buf = vec![0u8; chunks.len()];
+        chunks.read(&mut buf).unwrap();
+        received.push(buf);
+    }
+    assert_eq!(received.len(), 8);
+    for (i, msg) in received.iter().enumerate() {
+        assert_eq!(msg.as_slice(), &[i as u8; 40]);
+    }
+    assert_eq!(
+        assoc_b
+            .streams
+            .get(&0)
+            .unwrap()
+            .reassembly_queue
+            .get_num_bytes(),
+        0
+    );
+    assert_eq!(
+        assoc_b.streams.get(&0).unwrap().reassembly_queue.next_ssn,
+        start_ssn.wrapping_add(8)
+    );
 }

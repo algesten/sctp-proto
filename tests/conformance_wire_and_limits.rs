@@ -240,7 +240,47 @@ fn atomic_packet_decode_rejects_malformed_second_chunk_without_applying_first() 
 }
 
 #[test]
-fn non_zero_chunk_padding_is_rejected_without_corrupting_association() {
+fn crc32c_known_answer_vector_and_outbound_odd_payload_zero_padding() {
+    // Standard RFC 9260 / Castagnoli CRC32C known-answer vector.
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+    // Emit packets across odd lengths (including >= 512 B) to guard CRC and padding refactors;
+    // SimPeer::poll_transmits independently verifies CRC32C and zero padding on every packet.
+    let mut net = SimNet::established_snap(
+        TransportConfig::default().with_max_send_message_size(65_536),
+        TransportConfig::default().with_max_receive_message_size(65_536),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+    for &sz in &[1usize, 2, 3, 511, 512, 513, 1025] {
+        let payload: Vec<u8> = (0..sz).map(|i| ((i * 37 + 5) & 0xff) as u8).collect();
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&payload)
+            .unwrap();
+        let pkts = net.a.poll_transmits(net.now);
+        assert!(!pkts.is_empty());
+        for p in pkts {
+            verify_emitted_packet(&p);
+            net.b.receive(net.now, net.a.addr, p);
+        }
+        let got = net.b.read_all_messages(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, payload);
+        for s in net.b.poll_transmits(net.now) {
+            net.a.receive(net.now, net.b.addr, s);
+        }
+    }
+}
+
+#[test]
+fn current_behavior_non_zero_chunk_padding_is_rejected_without_corrupting_association() {
+    // Deviation note: RFC 9260 §3.2 requires receivers to ignore chunk padding bytes,
+    // while sctp-proto currently rejects chunks with non-zero padding without closing.
     let mut net = SimNet::established();
     net.a
         .assoc_mut()
@@ -258,7 +298,7 @@ fn non_zero_chunk_padding_is_rejected_without_corrupting_association() {
     net.b.receive(net.now, net.a.addr, Bytes::from(raw));
     assert!(
         net.b.read_all_messages(0).is_empty(),
-        "chunk with non-zero padding must be rejected"
+        "chunk with non-zero padding is rejected by current decoder"
     );
     assert!(!net.b.assoc().is_closed());
 }
@@ -330,13 +370,45 @@ fn data_on_out_of_range_stream_emits_invalid_stream_error_and_advances_tsn() {
     let pkt = build_sctp_packet(sp, dp, b_vtag, &[&bad_stream]);
     net.b.receive(net.now, net.a.addr, pkt);
     let replies = net.b.poll_transmits(net.now);
-    assert!(
-        replies.iter().any(|p| has_chunk_type(p, CT_ERROR)),
-        "invalid stream must produce ERROR chunk"
+    let err_chunk = replies
+        .iter()
+        .flat_map(|p| parse_wire_chunks(p))
+        .find(|c| c.typ == CT_ERROR)
+        .expect("invalid stream must produce ERROR chunk");
+    // Cause 1 = Invalid Stream Identifier, length 8, stream ID = 10
+    assert_eq!(
+        u16::from_be_bytes([err_chunk.value[0], err_chunk.value[1]]),
+        1
+    );
+    assert_eq!(
+        u16::from_be_bytes([err_chunk.value[4], err_chunk.value[5]]),
+        10
     );
     assert!(
         !net.b.assoc().stream_ids().contains(&10),
         "invalid stream ID must not be created"
+    );
+    // Fire delayed-ACK timer (or inspect SACK bundled with ERROR) and verify TSN advanced!
+    let mut sack = replies
+        .iter()
+        .flat_map(|p| parse_wire_chunks(p))
+        .find(|c| c.typ == CT_SACK)
+        .map(|c| parse_sack_value(&c.value));
+    if sack.is_none() {
+        net.advance_by(std::time::Duration::from_millis(210));
+        sack = net
+            .b
+            .poll_transmits(net.now)
+            .iter()
+            .flat_map(|p| parse_wire_chunks(p))
+            .find(|c| c.typ == CT_SACK)
+            .map(|c| parse_sack_value(&c.value));
+    }
+    assert_eq!(
+        sack.expect("expected SACK after invalid-stream DATA")
+            .cum_tsn,
+        tsn0.wrapping_add(1),
+        "cumulative TSN must advance past invalid-stream DATA chunk"
     );
 }
 
@@ -355,7 +427,8 @@ fn max_receive_message_size_rejects_oversized_fragmented_message() {
         .write(&vec![0x55; 3000]) // 3 fragments: 1200 + 1200 + 600 = 3000 > B's 2048 limit!
         .unwrap();
 
-    net.drive_until_idle(16);
+    // B closes silently without sending ABORT so A keeps T3 running; drive bounded rounds.
+    let _ = net.drive_bounded(16);
     assert!(
         net.b.assoc().is_closed(),
         "exceeding max_receive_message_size must close receiving association"
@@ -564,7 +637,7 @@ fn server_endpoint_multiplexes_16_concurrent_associations_cleanly() {
 #[test]
 fn ssn_u16_wraparound_end_to_end_delivers_all_65540_ordered_messages() {
     // Send 65,540 small ordered messages (spanning SSN 0..=65535 -> 0..=3) in tight bursts.
-    // Bundling packs ~48 messages per MTU packet (~1,365 packets total), completing in milliseconds!
+    // Bundling packs ~48 messages per MTU packet (~1,365 packets total), completing under 1s.
     let mut net = SimNet::established_snap(
         TransportConfig::default().with_max_receive_buffer_size(2 * 1024 * 1024),
         TransportConfig::default().with_max_receive_buffer_size(2 * 1024 * 1024),
@@ -662,30 +735,66 @@ fn sack_stays_within_mtu_even_with_hundreds_of_disjoint_gaps() {
     net.b.receive(net.now, net.a.addr, p0);
     let _ = net.b.poll_transmits(net.now);
 
-    // Inject 200 alternating even-offset TSNs (creating 200 disjoint gap blocks, 800B > 328B MTU)
-    let mut last_sack = None;
+    // Inject 200 alternating even-offset TSNs (creating 200 disjoint gap blocks, 800B > 328B MTU).
+    // MTU 328 - 12B common hdr - 16B SACK hdr = 300B => exact capacity is 300 / 4 = 75 gap blocks.
     for i in 1..=200u32 {
         let tsn = base_tsn.wrapping_add(i * 2);
         let chunk = build_data_chunk(0x07, tsn, 0, 0, 53, b"x"); // unordered single chunk
         let pkt = build_sctp_packet(sp, dp, b_vtag, &[&chunk]);
         net.b.receive(net.now, net.a.addr, pkt);
-        for s in net.b.poll_transmits(net.now) {
-            assert!(
-                s.len() <= 328,
-                "SACK length {} exceeded MTU 328 at gap #{i}",
-                s.len()
-            );
-            last_sack = Some(s);
-        }
+        let replies = net.b.poll_transmits(net.now);
+        assert_eq!(
+            replies.len(),
+            1,
+            "every out-of-order DATA must emit a fresh immediate SACK at gap #{i}"
+        );
+        assert!(
+            replies[0].len() <= 328,
+            "SACK length {} exceeded MTU 328 at gap #{i}",
+            replies[0].len()
+        );
+        let sack = parse_sack_value(&parse_wire_chunks(&replies[0])[0].value);
+        assert_eq!(sack.cum_tsn, base_tsn);
+        let expected_gaps: Vec<(u16, u16)> = (1..=i.min(75))
+            .map(|k| ((k * 2) as u16, (k * 2) as u16))
+            .collect();
+        assert_eq!(
+            sack.gaps, expected_gaps,
+            "SACK gap list mismatch at injection #{i}"
+        );
     }
+}
 
-    let sack = parse_sack_value(&parse_wire_chunks(&last_sack.unwrap())[0].value);
-    assert_eq!(sack.cum_tsn, base_tsn);
-    // Lowest gaps MUST be prioritized: first gap starts at offset 2!
-    assert_eq!(sack.gaps[0], (2, 2));
-    assert_eq!(sack.gaps[1], (4, 4));
-    assert!(
-        sack.gaps.len() < 200,
-        "SACK must truncate excess gaps to fit MTU"
-    );
+#[test]
+#[ignore = "known bug: unknown chunk 0x8F/0xCF stops parsing bundled DATA (RFC 9260 §3.2)"]
+fn known_bug_unknown_chunk_skip_and_continue_delivers_bundled_data() {
+    for unknown_type in [0x8Fu8, 0xCFu8] {
+        let mut net = SimNet::established();
+        net.a
+            .assoc_mut()
+            .open_stream(0, PayloadProtocolIdentifier::Binary)
+            .unwrap()
+            .write(b"seed")
+            .unwrap();
+        let p0 = net.a.poll_transmits(net.now).pop().unwrap();
+        let (sp, dp, b_vtag, _) = parse_common_header(&p0);
+        let tsn0 = data_tsn(&parse_wire_chunks(&p0)[0].value);
+        net.b.receive(net.now, net.a.addr, p0);
+        net.drive_until_idle(8);
+        let _ = net.b.read_all_messages(0);
+
+        // RFC 9260 §3.2: upper bits 10 (0x8F) and 11 (0xCF) mean skip unknown chunk and
+        // continue processing subsequent chunks in the packet!
+        let unk = build_chunk(unknown_type, 0, b"ext");
+        let data = build_data_chunk(0x03, tsn0.wrapping_add(1), 0, 1, 53, b"after-unknown");
+        let pkt = build_sctp_packet(sp, dp, b_vtag, &[&unk, &data]);
+        net.b.receive(net.now, net.a.addr, pkt);
+        let msgs = net.b.read_all_messages(0);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "DATA bundled after unknown chunk {unknown_type:#x} must still be delivered"
+        );
+        assert_eq!(msgs[0].0, b"after-unknown");
+    }
 }

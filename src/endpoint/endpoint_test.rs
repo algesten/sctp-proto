@@ -4285,125 +4285,309 @@ fn test_client_only_endpoint_ignores_unsolicited_init() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_shutdown_waits_for_inflight_and_pending_data() -> Result<()> {
-    fn drive_and_read(
-        pair: &mut Pair,
-        server_ch: AssociationHandle,
-        stream_id: u16,
-    ) -> Vec<Vec<u8>> {
-        let mut received = Vec::new();
-        for _ in 0..32 {
-            let mut progress = false;
-            if !pair.client.inbound.is_empty() || pair.client.timeout.is_some() {
-                pair.drive_client();
-                progress = true;
-            }
-            if !pair.server.inbound.is_empty() || pair.server.timeout.is_some() {
-                pair.drive_server();
-                progress = true;
-            }
-            if let Ok(mut s) = pair.server_conn_mut(server_ch).stream(stream_id) {
-                while let Ok(Some(chunks)) = s.read_sctp() {
-                    let mut buf = vec![0u8; chunks.len()];
-                    chunks.read(&mut buf).unwrap();
-                    received.push(buf);
-                }
-            }
-            if pair.server_conn_mut(server_ch).state() == AssociationState::Closed {
-                break;
-            }
-            if let Some(next) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
-                pair.time = next;
-            } else if !progress {
-                break;
-            }
-        }
-        received
-    }
-
-    // Case 1: DATA is already in flight and lost on the wire when shutdown() is called.
-    {
-        let mut pair = Pair::default();
-        let (client_ch, server_ch) = pair.connect();
-        establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
-
-        pair.client_conn_mut(client_ch)
-            .open_stream(0, PayloadProtocolIdentifier::Binary)?
-            .write(b"final-inflight")?;
-        pair.drive_client();
-        assert_eq!(pair.server.inbound.len(), 1);
-        // Drop the initial DATA packet so T3-rtx must retransmit it during shutdown.
-        pair.server.inbound.clear();
-
-        let now = pair.time;
-        let client = pair.client_conn_mut(client_ch);
-        client.shutdown()?;
-        assert_eq!(client.state(), AssociationState::ShutdownPending);
-        assert!(
-            client.poll_endpoint_event().is_none(),
-            "shutdown() must not emit Drained while DATA is in flight"
-        );
-        assert!(
-            client.poll_transmit(now).is_none(),
-            "SHUTDOWN must not be sent while DATA is unacknowledged"
-        );
-
-        let received = drive_and_read(&mut pair, server_ch, 0);
-        assert_eq!(received, vec![b"final-inflight".to_vec()]);
-        assert_eq!(
-            pair.server_conn_mut(server_ch).state(),
-            AssociationState::Closed
-        );
-    }
-
-    // Case 2: DATA is still queued in pending_queue (not yet polled) when shutdown() is called.
-    {
-        let mut pair = Pair::default();
-        let (client_ch, server_ch) = pair.connect();
-        establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
-
-        let now = pair.time;
-        let client = pair.client_conn_mut(client_ch);
-        client
-            .open_stream(0, PayloadProtocolIdentifier::Binary)?
-            .write(b"queued-before-shutdown")?;
-        client.shutdown()?;
-        assert_eq!(client.state(), AssociationState::ShutdownPending);
-        assert!(client.poll_endpoint_event().is_none());
-
-        // First transmit must carry the pending DATA chunk, NOT SHUTDOWN.
-        let tx = client
-            .poll_transmit(now)
-            .expect("queued DATA must be transmitted during ShutdownPending");
-        let Payload::RawEncode(pkts) = tx.payload else {
-            panic!("expected RawEncode");
+fn deliver_client_inbound_without_poll(pair: &mut Pair, client_ch: AssociationHandle) -> usize {
+    let mut delivered = 0;
+    while let Some((_, _, raw)) = pair.client.inbound.pop_front() {
+        let Some((_, DatagramEvent::AssociationEvent(ae))) =
+            pair.client
+                .endpoint
+                .handle(pair.time, pair.server.addr, None, None, raw)
+        else {
+            panic!("expected client AssociationEvent");
         };
-        let mut saw_data = false;
-        for raw in &pkts {
-            for c in Packet::unmarshal(raw)?.chunks {
-                assert!(
-                    c.as_any().downcast_ref::<ChunkShutdown>().is_none(),
-                    "SHUTDOWN must not precede acknowledgement of queued DATA"
-                );
-                if c.as_any().downcast_ref::<ChunkPayloadData>().is_some() {
-                    saw_data = true;
-                }
+        pair.client_conn_mut(client_ch).handle_event(ae);
+        delivered += 1;
+    }
+    delivered
+}
+
+fn drive_shutdown_and_read(
+    pair: &mut Pair,
+    client_ch: AssociationHandle,
+    server_ch: AssociationHandle,
+    stream_id: u16,
+    read_on_client: bool,
+) -> Vec<Vec<u8>> {
+    let mut received = Vec::new();
+    for _ in 0..64 {
+        pair.drive_client();
+        pair.drive_server();
+        let reader = if read_on_client {
+            pair.client_conn_mut(client_ch)
+        } else {
+            pair.server_conn_mut(server_ch)
+        };
+        if let Ok(mut s) = reader.stream(stream_id) {
+            while let Ok(Some(chunks)) = s.read_sctp() {
+                let mut buf = vec![0u8; chunks.len()];
+                chunks.read(&mut buf).unwrap();
+                received.push(buf);
             }
         }
-        assert!(saw_data, "expected queued DATA chunk in transmit");
-        for raw in pkts {
-            pair.server.inbound.push_back((pair.time, None, raw));
+        if pair.server_conn_mut(server_ch).state() == AssociationState::Closed
+            || pair.client_conn_mut(client_ch).state() == AssociationState::Closed
+        {
+            break;
         }
+        if pair.client.is_idle() && pair.server.is_idle() {
+            break;
+        }
+        if let Some(next) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+            pair.time = pair.time.max(next);
+        } else {
+            break;
+        }
+    }
+    received
+}
 
-        let received = drive_and_read(&mut pair, server_ch, 0);
-        assert_eq!(received, vec![b"queued-before-shutdown".to_vec()]);
-        assert_eq!(
-            pair.server_conn_mut(server_ch).state(),
-            AssociationState::Closed
-        );
+#[test]
+fn test_shutdown_waits_for_inflight_data_and_recovers_loss() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    pair.client_conn_mut(client_ch)
+        .open_stream(0, PayloadProtocolIdentifier::Binary)?
+        .write(b"final-inflight")?;
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    // Drop the initial DATA packet so T3-rtx must retransmit it during shutdown.
+    pair.server.inbound.clear();
+
+    let now = pair.time;
+    let client = pair.client_conn_mut(client_ch);
+    client.shutdown()?;
+    assert_eq!(client.state(), AssociationState::ShutdownPending);
+    assert!(
+        client.poll_endpoint_event().is_none(),
+        "shutdown() must not emit Drained while DATA is in flight"
+    );
+    assert!(
+        client.poll_transmit(now).is_none(),
+        "SHUTDOWN must not be sent while DATA is unacknowledged"
+    );
+
+    let received = drive_shutdown_and_read(&mut pair, client_ch, server_ch, 0, false);
+    assert_eq!(received, vec![b"final-inflight".to_vec()]);
+    assert!(
+        pair.client_conn_mut(client_ch).stats().get_num_t3timeouts() >= 1,
+        "dropped in-flight DATA must recover via T3-rtx before SHUTDOWN"
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::ShutdownSent
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch).state(),
+        AssociationState::Closed
+    );
+    // Endpoint::handle_event(Drained) already removed server routing when server closed.
+    assert!(pair.server.endpoint.associations.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_shutdown_drains_multi_flight_pending_data() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    // Queue 6 x 1000B (> initial cwnd 4380B) and call shutdown() before polling transmit.
+    let now = pair.time;
+    let client = pair.client_conn_mut(client_ch);
+    client.open_stream(0, PayloadProtocolIdentifier::Binary)?;
+    for i in 0..6u8 {
+        client.stream(0)?.write(&[i; 1000])?;
+    }
+    client.shutdown()?;
+    assert_eq!(client.state(), AssociationState::ShutdownPending);
+    assert!(client.poll_endpoint_event().is_none());
+
+    // First transmit must carry 4 DATA chunks (cwnd=4380) and NO SHUTDOWN chunk.
+    let tx = client
+        .poll_transmit(now)
+        .expect("queued DATA must be transmitted during ShutdownPending");
+    let Payload::RawEncode(pkts) = tx.payload else {
+        panic!("expected RawEncode");
+    };
+    assert_eq!(pkts.len(), 4);
+    for raw in &pkts {
+        for c in Packet::unmarshal(raw)?.chunks {
+            assert!(
+                c.as_any().downcast_ref::<ChunkShutdown>().is_none(),
+                "SHUTDOWN must not precede acknowledgement of queued DATA"
+            );
+        }
+    }
+    for raw in pkts {
+        pair.server.inbound.push_back((pair.time, None, raw));
+    }
+    // Deliver flight 1 to server and feed its SACKs back to client: 2 chunks remain pending.
+    pair.drive_server();
+    let mut received = Vec::new();
+    while let Ok(Some(chunks)) = pair.server_conn_mut(server_ch).stream(0)?.read_sctp() {
+        let mut buf = vec![0u8; chunks.len()];
+        chunks.read(&mut buf)?;
+        received.push(buf);
+    }
+    assert_eq!(received.len(), 4);
+    assert!(
+        deliver_client_inbound_without_poll(&mut pair, client_ch) > 0,
+        "expected SACKs for flight 1"
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::ShutdownPending,
+        "must remain ShutdownPending while 2 pending chunks remain unsent"
+    );
+
+    received.extend(drive_shutdown_and_read(
+        &mut pair, client_ch, server_ch, 0, false,
+    ));
+    assert_eq!(received.len(), 6);
+    for (i, msg) in received.iter().enumerate() {
+        assert_eq!(msg.as_slice(), &[i as u8; 1000]);
+    }
+    assert_eq!(
+        pair.server_conn_mut(server_ch).state(),
+        AssociationState::Closed
+    );
+    Ok(())
+}
+
+#[test]
+fn test_shutdown_received_drains_multi_flight_pending_data() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    // Server queues 6 x 1000B before client's SHUTDOWN arrives.
+    let server = pair.server_conn_mut(server_ch);
+    server.open_stream(0, PayloadProtocolIdentifier::Binary)?;
+    for i in 0..6u8 {
+        server.stream(0)?.write(&[i + 10; 1000])?;
     }
 
+    pair.client_conn_mut(client_ch).shutdown()?;
+    pair.drive_client();
+    let received = drive_shutdown_and_read(&mut pair, client_ch, server_ch, 0, true);
+    assert_eq!(received.len(), 6);
+    for (i, msg) in received.iter().enumerate() {
+        assert_eq!(msg.as_slice(), &[i as u8 + 10; 1000]);
+    }
+    assert_eq!(
+        pair.server_conn_mut(server_ch).state(),
+        AssociationState::Closed
+    );
+    Ok(())
+}
+
+#[test]
+fn test_shutdown_pending_timed_expiry_does_not_deadlock() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    // Fill initial cwnd (4 x 1000B reliable on stream 0) plus 1 timed message (10ms) on
+    // stream 2 that stays in pending_queue while its timer starts at `now`.
+    let now = pair.time;
+    {
+        let client = pair.client_conn_mut(client_ch);
+        client.open_stream(0, PayloadProtocolIdentifier::Binary)?;
+        for i in 0..4u8 {
+            client.stream(0)?.write(&[i; 1000])?;
+        }
+        client
+            .open_stream(2, PayloadProtocolIdentifier::Binary)?
+            .set_reliability_params(false, ReliabilityType::Timed, 10)?;
+        // 500B exceeds remaining cwnd (4380 - 4000 = 380B) so it stays in pending_queue.
+        client.stream(2)?.write(&[0xEE; 500])?;
+    }
+    // First poll sends the 4 reliable chunks and starts the 10ms clock on stream 2's pending msg.
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 4);
+    pair.client_conn_mut(client_ch).shutdown()?;
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::ShutdownPending
+    );
+
+    // Advance +50ms (past stream 2's 10ms deadline), let server ACK the 4 reliable chunks,
+    // and feed those SACKs to client so inflight_len == 0 while pending_len == 1 (expired!).
+    pair.time = now + Duration::from_millis(50);
+    pair.drive_server();
+    assert!(
+        deliver_client_inbound_without_poll(&mut pair, client_ch) > 0,
+        "expected SACKs for the 4 reliable chunks"
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::ShutdownPending
+    );
+    // Now poll_transmit expires the dead pending chunk and must immediately emit SHUTDOWN!
+    let later = pair.time;
+    let tx = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(later)
+        .expect("must emit SHUTDOWN immediately after pending timed DATA expires");
+    let Payload::RawEncode(pkts) = tx.payload else {
+        panic!("expected RawEncode");
+    };
+    assert_eq!(pkts.len(), 1);
+    assert!(
+        Packet::unmarshal(&pkts[0])?.chunks[0]
+            .as_any()
+            .downcast_ref::<ChunkShutdown>()
+            .is_some(),
+        "expected SHUTDOWN chunk once expired pending DATA cleared"
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::ShutdownSent
+    );
+    Ok(())
+}
+
+#[test]
+fn test_simultaneous_shutdown_from_shutdown_pending() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    pair.client_conn_mut(client_ch)
+        .open_stream(0, PayloadProtocolIdentifier::Binary)?
+        .write(b"simultaneous-inflight")?;
+    pair.drive_client();
+    let data_pkt = pair.server.inbound.pop_front().expect("DATA packet");
+
+    pair.client_conn_mut(client_ch).shutdown()?;
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::ShutdownPending
+    );
+
+    // Server initiates shutdown before receiving client's DATA -> sends SHUTDOWN to client.
+    pair.server_conn_mut(server_ch).shutdown()?;
+    pair.drive_server();
+    assert!(
+        deliver_client_inbound_without_poll(&mut pair, client_ch) > 0,
+        "expected SHUTDOWN from server"
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::ShutdownReceived,
+        "receiving SHUTDOWN in ShutdownPending with unacked DATA must enter ShutdownReceived"
+    );
+
+    // Deliver client's DATA packet to server and drive to completion.
+    pair.server.inbound.push_back(data_pkt);
+    let received = drive_shutdown_and_read(&mut pair, client_ch, server_ch, 0, false);
+    assert_eq!(received, vec![b"simultaneous-inflight".to_vec()]);
+    assert_eq!(
+        pair.client_conn_mut(client_ch).state(),
+        AssociationState::Closed
+    );
     Ok(())
 }
 

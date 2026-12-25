@@ -2932,11 +2932,11 @@ impl Association {
     fn handle_shutdown(&mut self, _: &ChunkShutdown) -> Result<Vec<Packet>> {
         let state = self.state();
 
-        if state == AssociationState::Established {
-            if self.outbound_queue.inflight_len() != 0 {
+        if state == AssociationState::Established || state == AssociationState::ShutdownPending {
+            if self.outbound_queue.inflight_len() != 0 || self.outbound_queue.pending_len() != 0 {
                 self.set_state(AssociationState::ShutdownReceived);
             } else {
-                // No more outstanding, send shutdown ack.
+                // No more outstanding or queued data, send shutdown ack.
                 self.will_send_shutdown_ack = true;
                 self.set_state(AssociationState::ShutdownAckSent);
 
@@ -3480,10 +3480,12 @@ impl Association {
                 self.set_state(AssociationState::ShutdownSent);
             }
         } else if state == AssociationState::ShutdownReceived {
-            // No more outstanding, send shutdown ack.
             should_awake_write_loop = true;
-            self.will_send_shutdown_ack = true;
-            self.set_state(AssociationState::ShutdownAckSent);
+            if self.outbound_queue.pending_len() == 0 {
+                // No more outstanding or queued data, send shutdown ack.
+                self.will_send_shutdown_ack = true;
+                self.set_state(AssociationState::ShutdownAckSent);
+            }
         }
 
         if should_awake_write_loop {
@@ -3703,15 +3705,30 @@ impl Association {
                 raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
                 (raw_packets, true)
             }
-            AssociationState::ShutdownPending => {
+            AssociationState::ShutdownPending | AssociationState::ShutdownReceived => {
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
                 raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
+                let had_pending = self.outbound_queue.pending_len() != 0;
                 raw_packets = self.gather_outbound_pending_data_packets(raw_packets, now);
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
                 raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
+                // If queued pending messages all expired before transmission (timed PR-SCTP),
+                // no SACK will arrive; advance shutdown once both queues become empty.
+                if had_pending
+                    && self.outbound_queue.inflight_len() == 0
+                    && self.outbound_queue.pending_len() == 0
+                {
+                    if state == AssociationState::ShutdownPending {
+                        self.will_send_shutdown = true;
+                        self.set_state(AssociationState::ShutdownSent);
+                    } else {
+                        self.will_send_shutdown_ack = true;
+                        self.set_state(AssociationState::ShutdownAckSent);
+                    }
+                }
                 self.gather_outbound_shutdown_packets(raw_packets, now)
             }
-            AssociationState::ShutdownSent | AssociationState::ShutdownReceived => {
+            AssociationState::ShutdownSent => {
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
                 raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);

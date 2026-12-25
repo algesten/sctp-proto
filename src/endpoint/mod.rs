@@ -418,7 +418,10 @@ impl Endpoint {
             return None;
         }
 
-        let server_config = self.server_config.as_ref().unwrap();
+        let Some(server_config) = self.server_config.as_ref() else {
+            debug!("refusing incoming INIT on endpoint without server config");
+            return None;
+        };
 
         if self.associations.len() >= server_config.concurrent_associations as usize
             || self.reject_new_associations

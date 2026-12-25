@@ -769,7 +769,10 @@ impl Association {
     /// - a call was made to `handle_timeout`
     #[must_use]
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Transmit> {
-        let (contents, _) = self.gather_outbound(now);
+        let (contents, ok) = self.gather_outbound(now);
+        if !ok {
+            let _ = self.close();
+        }
         if contents.is_empty() {
             None
         } else {
@@ -1766,7 +1769,7 @@ impl Association {
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkShutdownAck>() {
             self.handle_shutdown_ack(c)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkShutdownComplete>() {
-            self.handle_shutdown_complete(c)?
+            self.handle_shutdown_complete(p, c)?
         } else {
             return Err(Error::ErrChunkTypeUnhandled);
         };
@@ -2969,11 +2972,24 @@ impl Association {
         Ok(vec![])
     }
 
-    fn handle_shutdown_complete(&mut self, _: &ChunkShutdownComplete) -> Result<Vec<Packet>> {
+    fn handle_shutdown_complete(
+        &mut self,
+        p: &Packet,
+        c: &ChunkShutdownComplete,
+    ) -> Result<Vec<Packet>> {
         let state = self.state();
         if state == AssociationState::ShutdownAckSent {
-            self.timers.stop(Timer::T2Shutdown);
-            self.close()?;
+            // RFC 9260 section 8.5.1(C): T=0 matches our own Verification Tag;
+            // T=1 matches the peer's Verification Tag reflected from our SHUTDOWN-ACK.
+            let expected_tag = if c.reflected {
+                self.peer_verification_tag
+            } else {
+                self.my_verification_tag
+            };
+            if p.common_header.verification_tag == expected_tag {
+                self.timers.stop(Timer::T2Shutdown);
+                self.close()?;
+            }
         }
 
         Ok(vec![])
@@ -4096,7 +4112,7 @@ impl Association {
         } else if self.will_send_shutdown_complete {
             self.will_send_shutdown_complete = false;
 
-            let shutdown_complete = ChunkShutdownComplete {};
+            let shutdown_complete = ChunkShutdownComplete::default();
 
             if let Ok(raw) = self
                 .create_packet(vec![Box::new(shutdown_complete)])

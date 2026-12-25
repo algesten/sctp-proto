@@ -8,7 +8,11 @@ use super::{chunk_header::*, chunk_type::*, *};
 ///|   Type = 14   |Reserved     |T|      Length = 4               |
 ///+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 #[derive(Default, Debug, Clone)]
-pub(crate) struct ChunkShutdownComplete;
+pub(crate) struct ChunkShutdownComplete {
+    /// T-bit (flag 0x01, RFC 9260 section 3.3.13): set when replying out-of-the-blue
+    /// to a SHUTDOWN-ACK with its reflected Verification Tag.
+    pub(crate) reflected: bool,
+}
 
 /// makes chunkShutdownComplete printable
 impl fmt::Display for ChunkShutdownComplete {
@@ -21,7 +25,7 @@ impl Chunk for ChunkShutdownComplete {
     fn header(&self) -> ChunkHeader {
         ChunkHeader {
             typ: CT_SHUTDOWN_COMPLETE,
-            flags: 0,
+            flags: if self.reflected { 0x01 } else { 0 },
             value_length: self.value_length() as u16,
         }
     }
@@ -33,7 +37,9 @@ impl Chunk for ChunkShutdownComplete {
             return Err(Error::ErrChunkTypeNotShutdownComplete);
         }
 
-        Ok(ChunkShutdownComplete {})
+        Ok(ChunkShutdownComplete {
+            reflected: (header.flags & 0x01) != 0,
+        })
     }
 
     fn marshal_to(&self, writer: &mut BytesMut) -> Result<usize> {

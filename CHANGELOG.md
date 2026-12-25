@@ -5,6 +5,7 @@
   * Prevent panics when inserting received DATA into reassembly queues #90
   * Abort the association on DATA chunks without user data #88
   * Reduce DATA reassembly work and enforce negotiated inbound stream limits #91
+  * Keep SACKs within the MTU by reporting the lowest gaps that fit #92
 
 # 0.11.0
 

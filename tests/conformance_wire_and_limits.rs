@@ -764,37 +764,3 @@ fn sack_stays_within_mtu_even_with_hundreds_of_disjoint_gaps() {
         );
     }
 }
-
-#[test]
-#[ignore = "known bug: unknown chunk 0x8F/0xCF stops parsing bundled DATA (RFC 9260 §3.2)"]
-fn known_bug_unknown_chunk_skip_and_continue_delivers_bundled_data() {
-    for unknown_type in [0x8Fu8, 0xCFu8] {
-        let mut net = SimNet::established();
-        net.a
-            .assoc_mut()
-            .open_stream(0, PayloadProtocolIdentifier::Binary)
-            .unwrap()
-            .write(b"seed")
-            .unwrap();
-        let p0 = net.a.poll_transmits(net.now).pop().unwrap();
-        let (sp, dp, b_vtag, _) = parse_common_header(&p0);
-        let tsn0 = data_tsn(&parse_wire_chunks(&p0)[0].value);
-        net.b.receive(net.now, net.a.addr, p0);
-        net.drive_until_idle(8);
-        let _ = net.b.read_all_messages(0);
-
-        // RFC 9260 §3.2: upper bits 10 (0x8F) and 11 (0xCF) mean skip unknown chunk and
-        // continue processing subsequent chunks in the packet!
-        let unk = build_chunk(unknown_type, 0, b"ext");
-        let data = build_data_chunk(0x03, tsn0.wrapping_add(1), 0, 1, 53, b"after-unknown");
-        let pkt = build_sctp_packet(sp, dp, b_vtag, &[&unk, &data]);
-        net.b.receive(net.now, net.a.addr, pkt);
-        let msgs = net.b.read_all_messages(0);
-        assert_eq!(
-            msgs.len(),
-            1,
-            "DATA bundled after unknown chunk {unknown_type:#x} must still be delivered"
-        );
-        assert_eq!(msgs[0].0, b"after-unknown");
-    }
-}

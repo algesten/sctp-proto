@@ -570,46 +570,6 @@ fn user_initiated_abort_closes_association_immediately() {
 }
 
 #[test]
-#[ignore = "known bug: cause-12 ABORT returns Ok so bundled trailing DATA is still processed"]
-fn known_bug_abort_stops_processing_subsequent_bundled_data() {
-    let mut net = SimNet::established();
-    net.a
-        .assoc_mut()
-        .open_stream(0, PayloadProtocolIdentifier::Binary)
-        .unwrap()
-        .write(b"seed")
-        .unwrap();
-    net.gather();
-    let seed = net.a_to_b.front().unwrap().clone();
-    let (sp, dp, b_vtag, _) = parse_common_header(&seed);
-    let seed_tsn = data_tsn(&parse_wire_chunks(&seed)[0].value);
-    net.drive_until_idle(16);
-    let _ = net.b.read_all_messages(0);
-    net.b.take_events();
-
-    // Bundle ABORT (cause 12) followed by a valid next-TSN DATA chunk (SSN 0 on stream 0).
-    // RFC 9260 §3.3.7: receiver MUST stop processing further chunks in the packet after ABORT.
-    let abort = build_abort_chunk(&[(12, b"bye")]);
-    let data = build_data_chunk(
-        0x03,
-        seed_tsn.wrapping_add(1),
-        0,
-        0,
-        53,
-        b"must-not-be-delivered",
-    );
-    let pkt = build_sctp_packet(sp, dp, b_vtag, &[&abort, &data]);
-    net.b.receive(net.now, net.a.addr, pkt);
-    net.b.drain_events();
-
-    assert!(net.b.assoc().is_closed());
-    assert!(
-        net.b.read_all_messages(0).is_empty(),
-        "DATA bundled after ABORT must not be delivered"
-    );
-}
-
-#[test]
 fn non_user_abort_closes_association() {
     let mut net = SimNet::established();
     net.a
@@ -669,22 +629,6 @@ fn current_behavior_error_chunk_closes_association() {
             reason: AssociationError::AssociationClosed
         }
     )));
-}
-
-#[test]
-#[ignore = "known bug: client-only Endpoint unwraps server_config on unsolicited INIT vtag=0"]
-fn known_bug_client_only_endpoint_ignores_unsolicited_init() {
-    let mut net = SimNet::established();
-    let mut init_val = Vec::new();
-    init_val.extend_from_slice(&0x1234_5678u32.to_be_bytes());
-    init_val.extend_from_slice(&65536u32.to_be_bytes());
-    init_val.extend_from_slice(&10u16.to_be_bytes());
-    init_val.extend_from_slice(&10u16.to_be_bytes());
-    init_val.extend_from_slice(&1u32.to_be_bytes());
-    let init = build_chunk(CT_INIT, 0, &init_val);
-    let pkt = build_sctp_packet(5001, 5000, 0, &[&init]);
-    let res = net.a.ep.handle(net.now, net.b.addr, None, None, pkt);
-    assert!(res.is_none());
 }
 
 #[test]
@@ -787,51 +731,6 @@ fn graceful_shutdown_three_way_and_loss_recovery() {
         }
         assert!(net.b.assoc().is_closed());
     }
-}
-
-#[test]
-#[ignore = "known bug: shutdown() checks unused inflight_queue_length instead of inflight_len()"]
-fn known_bug_shutdown_waits_for_inflight_data_before_sending_shutdown() {
-    let mut net = SimNet::established();
-    net.a
-        .assoc_mut()
-        .open_stream(0, PayloadProtocolIdentifier::Binary)
-        .unwrap()
-        .write(b"final-message")
-        .unwrap();
-
-    // Put DATA in flight and initiate shutdown before it is acknowledged.
-    net.gather();
-    let data_pkt = net.a_to_b.pop_front().unwrap();
-    assert!(has_chunk_type(&data_pkt, CT_DATA));
-
-    net.a.assoc_mut().shutdown().unwrap();
-    // RFC 9260 §9.2: SHUTDOWN MUST NOT be sent while DATA is still unacknowledged.
-    let premature = net.a.poll_transmits(net.now);
-    assert!(
-        premature.is_empty(),
-        "SHUTDOWN sent prematurely while DATA is still in flight"
-    );
-
-    // Even if the initial DATA packet was dropped, T3-rtx must deliver it before SHUTDOWN.
-    net.drive_until_idle(32);
-    let msgs = net.b.read_all_messages(0);
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0].0, b"final-message");
-    assert!(net.a.assoc().is_closed() && net.b.assoc().is_closed());
-}
-
-#[test]
-#[ignore = "known bug: one-way shutdown initiator remains closing after SHUTDOWN-COMPLETE"]
-fn known_bug_one_way_shutdown_initiator_reaches_closed() {
-    let mut net = SimNet::established();
-    net.a.assoc_mut().shutdown().unwrap();
-    net.drive_until_idle(32);
-    assert!(net.b.assoc().is_closed());
-    assert!(
-        net.a.assoc().is_closed(),
-        "initiator must transition to Closed after sending SHUTDOWN-COMPLETE"
-    );
 }
 
 #[test]

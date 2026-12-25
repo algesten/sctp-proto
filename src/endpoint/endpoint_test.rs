@@ -4233,6 +4233,59 @@ fn test_data_outside_the_inbound_stream_count_gets_an_error_chunk() -> Result<()
 }
 
 #[test]
+fn test_client_only_endpoint_ignores_unsolicited_init() -> Result<()> {
+    let now = Instant::now();
+    let remote: SocketAddr = "127.0.0.1:5001".parse().unwrap();
+
+    let init_pkt = Packet {
+        common_header: CommonHeader {
+            source_port: 5001,
+            destination_port: 5000,
+            verification_tag: 0,
+        },
+        chunks: vec![Box::new(ChunkInit {
+            is_ack: false,
+            initial_tsn: 1,
+            num_outbound_streams: 10,
+            num_inbound_streams: 10,
+            initiate_tag: 0x1234_5678,
+            advertised_receiver_window_credit: 65_536,
+            params: vec![],
+        })],
+    }
+    .marshal()?;
+
+    // 1. Fresh client-only endpoint (server_config = None) ignores unsolicited INIT.
+    let mut client = Endpoint::new(Arc::new(EndpointConfig::default()), None);
+    assert!(
+        client
+            .handle(now, remote, None, None, init_pkt.clone())
+            .is_none()
+    );
+    assert!(client.poll_transmit().is_none());
+
+    // 2. Client-only endpoint with an active association ignores unsolicited INIT.
+    let (_ch, _assoc) = client
+        .connect(now, ClientConfig::default(), remote)
+        .unwrap();
+    assert!(
+        client
+            .handle(now, remote, None, None, init_pkt.clone())
+            .is_none()
+    );
+
+    // 3. Server endpoint whose server_config was cleared to None ignores unsolicited INIT.
+    let mut cleared = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(ServerConfig::default())),
+    );
+    cleared.set_server_config(None);
+    assert!(cleared.handle(now, remote, None, None, init_pkt).is_none());
+    assert!(cleared.poll_transmit().is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual end-to-end transfer measurement"]
 fn measure_queue_transfer() {
     for (name, transfer) in [

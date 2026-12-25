@@ -70,6 +70,9 @@ mod timer;
 mod association_test;
 
 #[cfg(test)]
+mod conformance_unit_test;
+
+#[cfg(test)]
 mod timed_reliability_test;
 
 /// The most unread DATA chunks kept at once.

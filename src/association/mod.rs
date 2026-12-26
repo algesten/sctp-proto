@@ -21,6 +21,7 @@ use crate::chunk::chunk_shutdown::ChunkShutdown;
 use crate::chunk::chunk_shutdown_ack::ChunkShutdownAck;
 use crate::chunk::chunk_shutdown_complete::ChunkShutdownComplete;
 use crate::chunk::chunk_type::CT_FORWARD_TSN;
+use crate::chunk::chunk_unknown::ChunkUnknown;
 use crate::config::COMMON_HEADER_SIZE;
 use crate::config::DATA_CHUNK_HEADER_SIZE;
 use crate::config::{ServerConfig, TransportConfig};
@@ -339,6 +340,7 @@ pub struct Association {
     delayed_ack_triggered: bool,
     immediate_ack_triggered: bool,
     invalid_stream_reported: bool,
+    unknown_chunk_reported: bool,
 
     pub(crate) stats: AssociationStats,
     ack_state: AckState,
@@ -444,6 +446,7 @@ impl Default for Association {
             delayed_ack_triggered: false,
             immediate_ack_triggered: false,
             invalid_stream_reported: false,
+            unknown_chunk_reported: false,
 
             stats: AssociationStats::default(),
             ack_state: AckState::default(),
@@ -1699,6 +1702,7 @@ impl Association {
         self.delayed_ack_triggered = false;
         self.immediate_ack_triggered = false;
         self.invalid_stream_reported = false;
+        self.unknown_chunk_reported = false;
     }
 
     fn handle_chunk_end(&mut self, now: Instant) {
@@ -1767,6 +1771,8 @@ impl Association {
             self.handle_shutdown_ack(c)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkShutdownComplete>() {
             self.handle_shutdown_complete(c)?
+        } else if let Some(c) = chunk_any.downcast_ref::<ChunkUnknown>() {
+            self.handle_unknown_chunk(c)
         } else {
             return Err(Error::ErrChunkTypeUnhandled);
         };
@@ -1778,6 +1784,32 @@ impl Association {
         }
 
         Ok(())
+    }
+
+    /// RFC 9260 section 3.2: report unrecognized chunks whose bit 6 is set
+    /// (`01` or `11`) in an ERROR chunk, capped at one ERROR per inbound packet
+    /// and bounded by the path MTU so malformed floods cannot amplify traffic.
+    fn handle_unknown_chunk(&mut self, c: &ChunkUnknown) -> Vec<Packet> {
+        if !c.should_report()
+            || self.peer_verification_tag == 0
+            || self.state() == AssociationState::Closed
+            || core::mem::replace(&mut self.unknown_chunk_reported, true)
+        {
+            return vec![];
+        }
+        // Common header (12) + ERROR chunk header (4) + error cause header (4) + raw
+        let max_raw =
+            (self.mtu as usize).saturating_sub(COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + 4);
+        if c.raw.len() > max_raw {
+            return vec![];
+        }
+        let cerr = ChunkError {
+            error_causes: vec![ErrorCause {
+                code: crate::chunk::UNRECOGNIZED_CHUNK_TYPE,
+                raw: c.raw.clone(),
+            }],
+        };
+        vec![self.create_packet(vec![Box::new(cerr)])]
     }
 
     fn handle_init(&mut self, p: &Packet, i: &ChunkInit) -> Result<Vec<Packet>> {

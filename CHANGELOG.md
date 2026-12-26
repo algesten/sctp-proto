@@ -6,6 +6,7 @@
   * Abort the association on DATA chunks without user data #88
   * Reduce DATA reassembly work and enforce negotiated inbound stream limits #91
   * Keep SACKs within the MTU by reporting the lowest gaps that fit #92
+  * Keep probing a closed window when the first DATA in flight was received #93
 
 # 0.11.0
 

@@ -2440,6 +2440,11 @@ impl Association {
         }
 
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
+        let duplicate = !can_push;
+        if duplicate {
+            let cap = self.sack_report_capacity();
+            self.payload_queue.record_duplicate(d.tsn, cap);
+        }
         let mut stream_handle_data = false;
         let mut defer_stream_data = false;
         let mut dropped = false;
@@ -2472,9 +2477,10 @@ impl Association {
             return Err(Error::ErrReceiveBufferExhausted);
         }
 
-        // RFC 9260 section 6.2: a dropped chunk MUST get a SACK right away,
-        // and MUST NOT be listed in it.
-        let immediate_sack = d.immediate_sack || dropped;
+        // RFC 9260 section 6.2: a dropped chunk MUST get a SACK right away and
+        // MUST NOT be listed in it; a duplicate DATA chunk MUST also trigger an
+        // immediate SACK reporting its TSN in Duplicate TSNs.
+        let immediate_sack = d.immediate_sack || dropped || duplicate;
 
         if defer_stream_data {
             // Admission already checked that the TSN is new.
@@ -2536,14 +2542,19 @@ impl Association {
         // past a gap would have to be kept until the gap closes, and nothing
         // limits how many of those the peer sends. The peer sends it again.
         let in_order = d.tsn == self.peer_last_tsn.wrapping_add(1);
+        let duplicate = !in_order && !self.payload_queue.can_push(d, self.peer_last_tsn);
         if in_order {
             let received = ChunkPayloadData {
                 tsn: d.tsn,
                 ..Default::default()
             };
             self.payload_queue.push(received, self.peer_last_tsn);
+        } else if duplicate {
+            let cap = self.sack_report_capacity();
+            self.payload_queue.record_duplicate(d.tsn, cap);
         }
-        let mut reply = self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack)?;
+        let mut reply =
+            self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack || duplicate)?;
 
         // A received packet is answered with one ERROR chunk, for the first
         // such DATA chunk in it that was acknowledged. Each ERROR chunk

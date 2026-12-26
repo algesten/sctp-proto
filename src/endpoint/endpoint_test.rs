@@ -1805,6 +1805,160 @@ fn test_assoc_delayed_ack() -> Result<()> {
 }
 
 #[test]
+fn test_duplicate_data_triggers_immediate_sack_with_dup_tsn() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    pair.client_conn_mut(client_ch)
+        .open_stream(0, PayloadProtocolIdentifier::Binary)?;
+
+    // Emit 3 packets (T0, T1, T2).
+    let mut pkts = Vec::new();
+    for i in 0..3u8 {
+        pair.client_conn_mut(client_ch).stream(0)?.write(&[i; 16])?;
+        let now = pair.time;
+        let tx = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now)
+            .expect("DATA transmit");
+        let Payload::RawEncode(raws) = tx.payload else {
+            panic!("expected RawEncode");
+        };
+        assert_eq!(raws.len(), 1);
+        pkts.push(raws[0].clone());
+    }
+    let t0 = Packet::unmarshal(&pkts[0])?.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkPayloadData>()
+        .unwrap()
+        .tsn;
+    let t2 = Packet::unmarshal(&pkts[2])?.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkPayloadData>()
+        .unwrap()
+        .tsn;
+
+    // 1. Deliver T0 once, fire its 200ms delayed ACK, and read T0.
+    let now = pair.time;
+    let Some((_, DatagramEvent::AssociationEvent(ae))) =
+        pair.server
+            .endpoint
+            .handle(now, pair.client.addr, None, None, pkts[0].clone())
+    else {
+        panic!("expected AssociationEvent");
+    };
+    pair.server_conn_mut(server_ch).handle_event(ae);
+    assert!(pair.server_conn_mut(server_ch).poll_transmit(now).is_none());
+    let ack_dl = pair
+        .server_conn_mut(server_ch)
+        .poll_timeout()
+        .expect("delayed ACK timer");
+    pair.time = ack_dl;
+    pair.server_conn_mut(server_ch).handle_timeout(ack_dl);
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .poll_transmit(ack_dl)
+            .is_some()
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .stream(0)?
+            .read_sctp()?
+            .is_some()
+    );
+
+    // 2. Re-deliver duplicate T0 -> MUST immediately emit SACK with duplicate_tsn = [t0].
+    let now = pair.time;
+    let Some((_, DatagramEvent::AssociationEvent(ae))) =
+        pair.server
+            .endpoint
+            .handle(now, pair.client.addr, None, None, pkts[0].clone())
+    else {
+        panic!("expected AssociationEvent");
+    };
+    pair.server_conn_mut(server_ch).handle_event(ae);
+    let tx = pair
+        .server_conn_mut(server_ch)
+        .poll_transmit(now)
+        .expect("duplicate DATA must trigger immediate SACK without waiting 200ms");
+    let Payload::RawEncode(raws) = tx.payload else {
+        panic!("expected RawEncode");
+    };
+    assert_eq!(raws.len(), 1);
+    let sack_pkt = Packet::unmarshal(&raws[0])?;
+    let sack = sack_pkt.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkSelectiveAck>()
+        .expect("expected SACK");
+    assert_eq!(sack.cumulative_tsn_ack, t0);
+    assert_eq!(sack.duplicate_tsn, vec![t0]);
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .stream(0)?
+            .read_sctp()?
+            .is_none()
+    );
+
+    // 3. Deliver T2 (leaving T1 missing), drain SACK, then deliver duplicate T2 ->
+    //    immediate SACK must report BOTH gap (2, 2) AND duplicate_tsn = [t2].
+    for round in 0..2 {
+        let Some((_, DatagramEvent::AssociationEvent(ae))) =
+            pair.server
+                .endpoint
+                .handle(now, pair.client.addr, None, None, pkts[2].clone())
+        else {
+            panic!("expected AssociationEvent");
+        };
+        pair.server_conn_mut(server_ch).handle_event(ae);
+        let tx = pair
+            .server_conn_mut(server_ch)
+            .poll_transmit(now)
+            .expect("expected immediate SACK");
+        let Payload::RawEncode(raws) = tx.payload else {
+            panic!("expected RawEncode");
+        };
+        let sack_pkt = Packet::unmarshal(&raws[0])?;
+        let sack = sack_pkt.chunks[0]
+            .as_any()
+            .downcast_ref::<ChunkSelectiveAck>()
+            .expect("expected SACK");
+        assert_eq!(sack.cumulative_tsn_ack, t0);
+        assert_eq!(sack.gap_ack_blocks.len(), 1);
+        assert_eq!(
+            (sack.gap_ack_blocks[0].start, sack.gap_ack_blocks[0].end),
+            (2, 2)
+        );
+        if round == 0 {
+            assert!(sack.duplicate_tsn.is_empty());
+        } else {
+            assert_eq!(sack.duplicate_tsn, vec![t2]);
+        }
+    }
+
+    // 4. Flood 500 duplicates before polling -> SACK stays strictly within path MTU.
+    for _ in 0..500 {
+        let Some((_, DatagramEvent::AssociationEvent(ae))) =
+            pair.server
+                .endpoint
+                .handle(now, pair.client.addr, None, None, pkts[0].clone())
+        else {
+            panic!("expected AssociationEvent");
+        };
+        pair.server_conn_mut(server_ch).handle_event(ae);
+    }
+    let tx = pair
+        .server_conn_mut(server_ch)
+        .poll_transmit(now)
+        .expect("SACK after duplicate flood");
+    let Payload::RawEncode(raws) = tx.payload else {
+        panic!("expected RawEncode");
+    };
+    assert!(raws[0].len() <= pair.server_conn_mut(server_ch).mtu as usize);
+    Ok(())
+}
+
+#[test]
 fn test_assoc_reset_close_one_way() -> Result<()> {
     //let _guard = subscribe();
 

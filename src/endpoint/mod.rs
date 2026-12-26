@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use alloc::vec;
 use core::fmt;
 use core::iter;
 use core::net::{IpAddr, SocketAddr};
@@ -12,9 +13,14 @@ use core::ops::{Index, IndexMut};
 use std::collections::HashMap;
 use std::time::Instant;
 
+use crate::chunk::chunk_shutdown_complete::ChunkShutdownComplete;
+use crate::chunk::chunk_type::CT_SHUTDOWN_ACK;
+use crate::chunk::chunk_type::CT_SHUTDOWN_COMPLETE;
 use crate::chunk::{chunk_init::ChunkInit, chunk_type::CT_INIT};
 use crate::config::MAX_SNAP_INIT_BYTES;
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig, TransportConfig};
+use crate::packet::CommonHeader;
+use crate::packet::Packet;
 use crate::packet::PartialDecode;
 use crate::shared::AssociationEvent;
 use crate::shared::{AssociationEventInner, AssociationId};
@@ -140,7 +146,13 @@ impl Endpoint {
         //
         let dst_cid = partial_decode.common_header.verification_tag;
         let known_ch = if dst_cid > 0 {
-            self.association_ids.get(&dst_cid).cloned()
+            self.association_ids.get(&dst_cid).cloned().or_else(|| {
+                // RFC 9260 section 8.5.1(C): an OOTB SHUTDOWN-COMPLETE with the
+                // T-bit set carries the peer's reflected Verification Tag.
+                (partial_decode.first_chunk_type == CT_SHUTDOWN_COMPLETE)
+                    .then(|| self.association_ids_init.get(&dst_cid).cloned())
+                    .flatten()
+            })
         } else {
             //TODO: improve INIT handling for DoS attack
             if partial_decode.first_chunk_type == CT_INIT {
@@ -167,6 +179,29 @@ impl Endpoint {
                     },
                 ))),
             ));
+        }
+
+        // RFC 9260 section 8.4(5): answer an OOTB SHUTDOWN-ACK with a
+        // SHUTDOWN-COMPLETE reflecting its Verification Tag and setting T=1.
+        if partial_decode.first_chunk_type == CT_SHUTDOWN_ACK && dst_cid > 0 {
+            let reply = Packet {
+                common_header: CommonHeader {
+                    source_port: partial_decode.common_header.destination_port,
+                    destination_port: partial_decode.common_header.source_port,
+                    verification_tag: dst_cid,
+                },
+                chunks: vec![Box::new(ChunkShutdownComplete { reflected: true })],
+            };
+            if let Ok(raw) = reply.marshal() {
+                self.transmits.push_back(Transmit {
+                    now,
+                    remote,
+                    payload: Payload::RawEncode(vec![raw]),
+                    ecn: None,
+                    local_ip,
+                });
+            }
+            return None;
         }
 
         //

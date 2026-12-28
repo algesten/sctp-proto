@@ -7,6 +7,7 @@
   * Reduce DATA reassembly work and enforce negotiated inbound stream limits #91
   * Keep SACKs within the MTU by reporting the lowest gaps that fit #92
   * Report duplicate DATA and acknowledge it immediately #103
+  * Acknowledge DATA that closes a TSN gap immediately #104
 
 # 0.11.0
 

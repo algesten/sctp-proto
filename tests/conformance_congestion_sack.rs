@@ -838,17 +838,9 @@ fn sack_cumulative_and_gap_ack_exact_accounting_across_multi_hole_loss() {
     assert_eq!(s.cum_tsn, t0.wrapping_add(7));
     assert_eq!(s.gaps, vec![(2, 2)]);
 
-    // Fill T8 -> closes the final gap (payload_queue empties, ack_state was Idle), so B arms
-    // its 200ms delayed-ACK timer; firing it yields cum_tsn = T9, gaps = [], a_rwnd = RX_BUF-1000.
-    net.b.receive(net.now, net.a.addr, pkts[8].clone());
-    assert!(net.b.poll_transmits(net.now).is_empty());
-    let deadline = net.b.poll_timeout().expect("delayed-ACK timer must arm");
-    assert_eq!(deadline.duration_since(net.now), Duration::from_millis(200));
-    net.now = deadline;
-    net.b.handle_timeout(net.now);
-    let final_sacks = net.b.poll_transmits(net.now);
-    assert_eq!(final_sacks.len(), 1);
-    let s = parse_sack_value(&parse_wire_chunks(&final_sacks[0])[0].value);
+    // Fill T8 -> closes the final gap, still an immediate SACK: cum_tsn = T9, gaps = [],
+    // a_rwnd = RX_BUF-1000.
+    let s = deliver_and_sack(&mut net, 8);
     assert_eq!(s.cum_tsn, t0.wrapping_add(9));
     assert!(s.gaps.is_empty());
     assert_eq!(s.a_rwnd, RX_BUF - 1000);
@@ -1339,4 +1331,94 @@ fn duplicate_data_after_a_lost_sack_is_acknowledged_at_once() {
     assert_eq!(sacks.len(), 1, "the SACK for a duplicate must not wait");
     let sack = parse_sack_value(&parse_wire_chunks(&sacks[0])[0].value);
     assert_eq!((sack.cum_tsn, sack.dups), (tsn, vec![tsn]));
+}
+
+/// Until this SACK arrives the sender cannot tell that its retransmission did.
+#[test]
+fn data_that_closes_a_gap_is_acknowledged_at_once() {
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+    let mut pkts = Vec::new();
+    for i in 0..4u8 {
+        net.a
+            .assoc_mut()
+            .stream(0)
+            .unwrap()
+            .write(&[i; 500])
+            .unwrap();
+        pkts.extend(net.a.poll_transmits(net.now));
+    }
+    let tsns: Vec<u32> = pkts
+        .iter()
+        .map(|p| data_tsn(&parse_wire_chunks(p)[0].value))
+        .collect();
+
+    // The first packet is lost, the other three trigger its fast retransmit.
+    for p in &pkts[1..] {
+        net.b.receive(net.now, net.a.addr, p.clone());
+        for sack in net.b.poll_transmits(net.now) {
+            net.a.receive(net.now, net.b.addr, sack);
+        }
+    }
+    let resent = net.a.poll_transmits(net.now).remove(0);
+    assert_eq!(data_tsn(&parse_wire_chunks(&resent)[0].value), tsns[0]);
+    net.b.receive(net.now, net.a.addr, resent);
+
+    let sacks = net.b.poll_transmits(net.now);
+    assert_eq!(sacks.len(), 1, "the SACK that closes the gap must not wait");
+    let sack = parse_sack_value(&parse_wire_chunks(&sacks[0])[0].value);
+    assert_eq!((sack.cum_tsn, sack.gaps), (tsns[3], vec![]));
+    net.a.receive(net.now, net.b.addr, sacks[0].clone());
+    assert_eq!(
+        net.a.assoc_mut().stream(0).unwrap().buffered_amount(),
+        Ok(0)
+    );
+
+    // With no gap left, DATA in order is back to delayed SACKs.
+    net.a.assoc_mut().stream(0).unwrap().write(b"msg").unwrap();
+    let next = net.a.poll_transmits(net.now).remove(0);
+    net.b.receive(net.now, net.a.addr, next);
+    assert!(net.b.poll_transmits(net.now).is_empty());
+}
+
+/// The TSN of refused DATA is acknowledged too, so it can also be the one that closes a gap.
+#[test]
+fn data_on_an_invalid_stream_that_closes_a_gap_is_acknowledged_at_once() {
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default().with_max_num_outbound_streams(16),
+        TransportConfig::default().with_max_num_inbound_streams(4),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .write(b"msg")
+        .unwrap();
+    let sent = net.a.poll_transmits(net.now).pop().unwrap();
+    let (sp, dp, b_vtag, _) = parse_common_header(&sent);
+    let tsn = data_tsn(&parse_wire_chunks(&sent)[0].value);
+
+    let after_gap = build_data_chunk(0x03, tsn.wrapping_add(1), 0, 0, 53, b"msg");
+    let after_gap = build_sctp_packet(sp, dp, b_vtag, &[&after_gap]);
+    net.b.receive(net.now, net.a.addr, after_gap);
+    let sacks = net.b.poll_transmits(net.now);
+    let sack = parse_sack_value(&parse_wire_chunks(&sacks[0])[0].value);
+    assert_eq!(sack.gaps, vec![(2, 2)]);
+
+    let fills_gap = build_data_chunk(0x03, tsn, 10, 0, 53, b"bad");
+    let fills_gap = build_sctp_packet(sp, dp, b_vtag, &[&fills_gap]);
+    net.b.receive(net.now, net.a.addr, fills_gap);
+    let replies = net.b.poll_transmits(net.now);
+    let sack = replies
+        .iter()
+        .flat_map(|p| parse_wire_chunks(p))
+        .find(|c| c.typ == CT_SACK)
+        .expect("the SACK that closes the gap must not wait");
+    let sack = parse_sack_value(&sack.value);
+    assert_eq!((sack.cum_tsn, sack.gaps), (tsn.wrapping_add(1), vec![]));
 }

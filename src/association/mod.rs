@@ -2477,8 +2477,11 @@ impl Association {
         }
 
         // RFC 9260 section 6.2: a dropped chunk MUST get a SACK right away,
-        // and MUST NOT be listed in it.
-        let immediate_sack = d.immediate_sack || dropped;
+        // and MUST NOT be listed in it. While a gap is open any DATA SHOULD
+        // get one too (section 6.7), and so SHOULD the chunk that fills it
+        // (RFC 5681 section 4.2).
+        let gap_open = !self.payload_queue.is_empty();
+        let immediate_sack = d.immediate_sack || dropped || gap_open;
 
         if defer_stream_data {
             // Admission already checked that the TSN is new.
@@ -2540,6 +2543,7 @@ impl Association {
         // past a gap would have to be kept until the gap closes, and nothing
         // limits how many of those the peer sends. The peer sends it again.
         let in_order = d.tsn == self.peer_last_tsn.wrapping_add(1);
+        let gap_open = !self.payload_queue.is_empty();
         if in_order {
             let received = ChunkPayloadData {
                 tsn: d.tsn,
@@ -2547,7 +2551,8 @@ impl Association {
             };
             self.payload_queue.push(received, self.peer_last_tsn);
         }
-        let mut reply = self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack)?;
+        let mut reply =
+            self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack || gap_open)?;
 
         // A received packet is answered with one ERROR chunk, for the first
         // such DATA chunk in it that was acknowledged. Each ERROR chunk

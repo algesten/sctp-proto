@@ -1310,3 +1310,33 @@ fn delayed_ack_timer_fires_consistently_at_200ms_and_cancels_on_second_packet() 
         "immediate SACK on 2nd packet must cancel pending 200ms delayed-ACK timer"
     );
 }
+
+/// The sender waits for this answer with a cwnd of one packet, so it must not be delayed.
+#[test]
+fn duplicate_data_after_a_lost_sack_is_acknowledged_at_once() {
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap();
+    net.a.assoc_mut().stream(0).unwrap().write(b"msg").unwrap();
+    let sent = net.a.poll_transmits(net.now).pop().unwrap();
+    let tsn = data_tsn(&parse_wire_chunks(&sent)[0].value);
+    net.b.receive(net.now, net.a.addr, sent);
+
+    // The delayed SACK is lost.
+    net.now = net.b.poll_timeout().unwrap();
+    net.b.handle_timeout(net.now);
+    assert_eq!(net.b.poll_transmits(net.now).len(), 1);
+
+    net.now = net.a.poll_timeout().unwrap();
+    net.a.handle_timeout(net.now);
+    let resent = net.a.poll_transmits(net.now).pop().unwrap();
+    assert_eq!(data_tsn(&parse_wire_chunks(&resent)[0].value), tsn);
+    net.b.receive(net.now, net.a.addr, resent);
+
+    let sacks = net.b.poll_transmits(net.now);
+    assert_eq!(sacks.len(), 1, "the SACK for a duplicate must not wait");
+    let sack = parse_sack_value(&parse_wire_chunks(&sacks[0])[0].value);
+    assert_eq!((sack.cum_tsn, sack.dups), (tsn, vec![tsn]));
+}

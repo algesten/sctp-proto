@@ -143,6 +143,13 @@ impl PayloadQueue {
         }
     }
 
+    /// Remember a duplicate for the next SACK, up to the `capacity` one can carry.
+    pub(crate) fn record_duplicate(&mut self, tsn: u32, capacity: usize) {
+        if self.dup_tsn.len() < capacity {
+            self.dup_tsn.push(tsn);
+        }
+    }
+
     /// popDuplicates returns an array of TSN values that were found duplicate.
     pub(crate) fn pop_duplicates(&mut self) -> Vec<u32> {
         core::mem::take(&mut self.dup_tsn)

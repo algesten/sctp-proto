@@ -9071,3 +9071,51 @@ fn quiet_receiver() -> Association {
     a.control_queue.clear(); // the INIT
     a
 }
+
+#[test]
+fn test_duplicate_data_is_reported_in_an_immediate_sack() -> Result<()> {
+    let mut a = quiet_receiver();
+    let invalid_stream = a.my_max_num_inbound_streams;
+
+    // The SACK for new DATA is delayed. The one for its duplicate is not.
+    receive_capacity_datagram(&mut a, one_byte_fragment(1, 1, 0))?;
+    assert_eq!(sack_due(&mut a), None);
+    a.on_ack_timeout();
+    assert_eq!(sack_due(&mut a), Some((1, vec![])));
+    receive_capacity_datagram(&mut a, one_byte_fragment(1, 1, 0))?;
+    assert_eq!(sack_due(&mut a), Some((1, vec![1])));
+    assert_eq!(sack_due(&mut a), None);
+
+    // The same holds above a gap, and on a stream that does not exist.
+    receive_capacity_datagram(&mut a, one_byte_fragment(3, 1, 0))?;
+    assert_eq!(sack_due(&mut a), Some((1, vec![])));
+    let held = receive_capacity_bytes_held(&a);
+    for (tsn, stream) in [(3, 1), (1, invalid_stream)] {
+        receive_capacity_datagram(&mut a, one_byte_fragment(tsn, stream, 0))?;
+        assert_eq!(sack_due(&mut a), Some((1, vec![tsn])));
+    }
+    assert_eq!(receive_capacity_bytes_held(&a), held);
+    Ok(())
+}
+
+/// The cumulative TSN ack and duplicate TSNs of the SACK that is due now, if any.
+fn sack_due(a: &mut Association) -> Option<(u32, Vec<u32>)> {
+    let packets = a.gather_outbound(Instant::now()).0;
+    assert!(packets.len() <= 1);
+    let packet = Packet::unmarshal(packets.first()?).unwrap();
+    let sack = packet.chunks[0].as_any();
+    let sack = sack.downcast_ref::<ChunkSelectiveAck>().unwrap();
+    Some((sack.cumulative_tsn_ack, sack.duplicate_tsn.clone()))
+}
+
+#[test]
+fn test_unsent_duplicate_reports_are_bounded() -> Result<()> {
+    let mut a = quiet_receiver();
+    let capacity = a.sack_report_capacity();
+    receive_capacity_datagram(&mut a, one_byte_fragment(1, 1, 0))?;
+    for _ in 0..capacity + 10 {
+        receive_capacity_datagram(&mut a, one_byte_fragment(1, 1, 0))?;
+    }
+    assert_eq!(a.payload_queue.pop_duplicates(), vec![1; capacity]);
+    Ok(())
+}

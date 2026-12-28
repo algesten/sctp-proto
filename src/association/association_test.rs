@@ -6766,7 +6766,7 @@ fn late_ack_of_abandoned_data_resets_errors_but_duplicates_do_not() {
     let mut a = fragmented_retransmission_fixture(0);
     a.send_next_data_chunk(now).unwrap();
     assert!(a.abandon_if_needed(1, now));
-    a.timers = TimerTable::new(None, Some(1), 60000);
+    a.timers = TimerTable::new(None, Some(1), 60000, None);
     a.timers.start(Timer::T3RTX, now, 1);
     assert_eq!(
         a.timers
@@ -6804,7 +6804,7 @@ fn forward_only_marker_ack_does_not_reset_peer_errors() {
     a.send_next_data_chunk(now).unwrap();
     assert!(a.abandon_if_needed(1, now));
     assert_eq!(a.outbound_queue.get(2).unwrap().nsent, 0);
-    a.timers = TimerTable::new(None, Some(1), 60000);
+    a.timers = TimerTable::new(None, Some(1), 60000, None);
     a.timers.start(Timer::T3RTX, now, 1);
     assert_eq!(
         a.timers

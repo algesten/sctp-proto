@@ -70,7 +70,7 @@ fn rto_manager_rfc4960_estimator_clamping_reset_and_freeze() {
 #[test]
 fn timer_table_backoff_overflow_guard_suppress_and_next_timeout() {
     let base = Instant::now();
-    let mut tt = TimerTable::new(Some(2), None, 60_000);
+    let mut tt = TimerTable::new(Some(2), None, 60_000, None);
 
     // T1Init backoff with max_retrans = Some(2): retries 1, 2 succeed; retry 3 fails
     tt.start(Timer::T1Init, base, 1000);
@@ -140,6 +140,32 @@ fn timer_table_backoff_overflow_guard_suppress_and_next_timeout() {
     tt.start(Timer::Ack, base, 200);
     tt.start(Timer::T2Shutdown, base, 500);
     assert_eq!(tt.next_timeout(), Some(base + Duration::from_millis(200)));
+}
+
+#[test]
+fn max_timer_backoff_bounds_the_doubling_and_never_the_rto() {
+    // The seconds between the expiries of a T3-rtx timer nothing acknowledges.
+    let intervals = |rto: u64, max_backoff: Option<u64>| {
+        let mut timers = TimerTable::new(None, None, 60_000, max_backoff);
+        let mut now = Instant::now();
+        (0..8)
+            .map(|_| {
+                timers.start(Timer::T3RTX, now, rto);
+                let expiry = timers.get(Timer::T3RTX).unwrap();
+                let interval = (expiry - now).as_secs();
+                now = expiry;
+                assert!(timers.is_expired(Timer::T3RTX, now).0);
+                interval
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(intervals(1_000, None), [1, 2, 4, 8, 16, 32, 60, 60]);
+    assert_eq!(intervals(1_000, Some(3_000)), [1, 2, 3, 3, 3, 3, 3, 3]);
+    assert_eq!(intervals(1_000, Some(1_000)), [1; 8]);
+    // A path whose round trips are longer than the bound keeps its RTO.
+    assert_eq!(intervals(5_000, Some(3_000)), [5; 8]);
+    // The maximum RTO still holds.
+    assert_eq!(intervals(1_000, Some(90_000)), [1, 2, 4, 8, 16, 32, 60, 60]);
 }
 
 #[test]

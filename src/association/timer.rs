@@ -38,6 +38,8 @@ pub(crate) struct TimerTable {
     no_error_count: [bool; TIMER_COUNT],
     /// Maximum RTO value for exponential backoff.
     rto_max: u64,
+    /// Maximum interval of a timer that has backed off. `None` means `rto_max`.
+    max_backoff: Option<u64>,
 }
 
 impl Default for TimerTable {
@@ -48,6 +50,7 @@ impl Default for TimerTable {
             max_retrans: [None; TIMER_COUNT],
             no_error_count: [false; TIMER_COUNT],
             rto_max: 60000, // Default RTO_MAX
+            max_backoff: None,
         }
     }
 }
@@ -57,6 +60,7 @@ impl TimerTable {
         max_init_retransmits: Option<usize>,
         max_data_retransmits: Option<usize>,
         rto_max: u64,
+        max_backoff: Option<u64>,
     ) -> Self {
         TimerTable {
             max_retrans: [
@@ -68,6 +72,7 @@ impl TimerTable {
                 None,                 //Ack (unlimited)
             ],
             rto_max,
+            max_backoff,
             ..Default::default()
         }
     }
@@ -88,7 +93,12 @@ impl TimerTable {
         let interval = if timer == Timer::Ack {
             interval
         } else {
-            calculate_next_timeout(interval, self.retrans[timer as usize], self.rto_max)
+            calculate_next_timeout(
+                interval,
+                self.retrans[timer as usize],
+                self.rto_max,
+                self.max_backoff,
+            )
         };
 
         let time = now + Duration::from_millis(interval);
@@ -234,15 +244,18 @@ impl RtoManager {
     }
 }
 
-fn calculate_next_timeout(rto: u64, n_rtos: usize, rto_max: u64) -> u64 {
+fn calculate_next_timeout(rto: u64, n_rtos: usize, rto_max: u64, max_backoff: Option<u64>) -> u64 {
     // RFC 4096 sec 6.3.3.  Handle T3-rtx Expiration
     //   E2)  For the destination address for which the timer expires, set RTO
     //        <- RTO * 2 ("back off the timer").  The maximum value discussed
     //        in rule C7 above (RTO.max) may be used to provide an upper bound
     //        to this doubling operation.
+    // A tighter bound on the doubling never cuts the RTO itself, which follows
+    // from the measured round trips.
+    let bound = max_backoff.map_or(rto_max, |max| max.max(rto).min(rto_max));
     if n_rtos < 31 {
-        core::cmp::min(rto << n_rtos, rto_max)
+        core::cmp::min(rto << n_rtos, bound)
     } else {
-        rto_max
+        bound
     }
 }

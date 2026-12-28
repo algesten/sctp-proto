@@ -60,6 +60,11 @@ pub struct TransportConfig {
     /// Default: 60000
     rto_max_ms: u64,
 
+    /// Maximum time between two expiries of a retransmission timer that has
+    /// backed off, in milliseconds.
+    /// Default: None (only `rto_max_ms` bounds it)
+    max_timer_backoff_ms: Option<u64>,
+
     /// SCTP source port when this endpoint initiates the association.
     ///
     /// Default: [`DEFAULT_SCTP_PORT`]
@@ -84,6 +89,7 @@ impl Default for TransportConfig {
             rto_initial_ms: RTO_INITIAL,
             rto_min_ms: RTO_MIN,
             rto_max_ms: RTO_MAX,
+            max_timer_backoff_ms: None,
             local_port: DEFAULT_SCTP_PORT,
             remote_port: DEFAULT_SCTP_PORT,
         }
@@ -182,6 +188,41 @@ impl TransportConfig {
         self
     }
 
+    /// Bound how long a retransmission timer backs off, in milliseconds.
+    ///
+    /// Each expiry of a timer doubles the time to its next one, up to the maximum
+    /// RTO, which RFC 9260 recommends to be 60 seconds. After an outage, the
+    /// association then learns that its peer is back only at the next expiry, which
+    /// can be as far away as the outage was long. A lower bound finds out sooner, at
+    /// the cost of more retransmissions while the peer is gone: each expiry may send
+    /// again everything that was in flight.
+    ///
+    /// Unlike [`Self::with_rto_max_ms`], this leaves the RTO that is computed from
+    /// measured round trips alone. A timer never expires sooner than that RTO, so a
+    /// path that has been measured to be slow is not taken for a lossy one. A round
+    /// trip is never measured on DATA that was sent more than once, though. If round
+    /// trips are longer than the initial RTO from the start, or grow well past the
+    /// bound during an association, the RTO may not follow, and DATA is then sent
+    /// again before its acknowledgement can arrive.
+    ///
+    /// The bound applies to every retransmission timer: those of the handshake, the
+    /// shutdown, DATA, and stream resets. A limit on retransmissions is therefore
+    /// reached sooner. With the default of [`Self::with_max_init_retransmits`], a
+    /// bound of 1 second gives up a handshake that nobody answers after 27 seconds
+    /// instead of 333, and a stream reset after about 9 instead of 243. Raise that
+    /// limit, and [`Self::with_max_data_retransmits`] if it is set, along with a low
+    /// bound.
+    ///
+    /// The `max_timer_backoff_duration` of libwebrtc's dcSCTP is similar, but reaches
+    /// only the timer that retransmits DATA, and once that timer has backed off, cuts
+    /// its wait to the bound even where the computed RTO is longer.
+    ///
+    /// `None` leaves the doubling bounded by the maximum RTO alone.
+    pub fn with_max_timer_backoff_ms(mut self, value: Option<u64>) -> Self {
+        self.max_timer_backoff_ms = value;
+        self
+    }
+
     /// Set the SCTP source port used when initiating an association.
     /// A zero port is rejected by [`crate::Endpoint::connect`].
     pub fn with_local_port(mut self, value: u16) -> Self {
@@ -214,6 +255,10 @@ impl TransportConfig {
 
     pub(crate) fn rto_max_ms(&self) -> u64 {
         self.rto_max_ms
+    }
+
+    pub(crate) fn max_timer_backoff_ms(&self) -> Option<u64> {
+        self.max_timer_backoff_ms
     }
 
     pub(crate) fn local_port(&self) -> u16 {

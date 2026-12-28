@@ -1383,3 +1383,42 @@ fn data_that_closes_a_gap_is_acknowledged_at_once() {
     net.b.receive(net.now, net.a.addr, next);
     assert!(net.b.poll_transmits(net.now).is_empty());
 }
+
+/// The TSN of refused DATA is acknowledged too, so it can also be the one that closes a gap.
+#[test]
+fn data_on_an_invalid_stream_that_closes_a_gap_is_acknowledged_at_once() {
+    let mut net = SimNet::handshake_with_configs(
+        EndpointConfig::new(),
+        EndpointConfig::new(),
+        TransportConfig::default().with_max_num_outbound_streams(16),
+        TransportConfig::default().with_max_num_inbound_streams(4),
+    );
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .write(b"msg")
+        .unwrap();
+    let sent = net.a.poll_transmits(net.now).pop().unwrap();
+    let (sp, dp, b_vtag, _) = parse_common_header(&sent);
+    let tsn = data_tsn(&parse_wire_chunks(&sent)[0].value);
+
+    let after_gap = build_data_chunk(0x03, tsn.wrapping_add(1), 0, 0, 53, b"msg");
+    let after_gap = build_sctp_packet(sp, dp, b_vtag, &[&after_gap]);
+    net.b.receive(net.now, net.a.addr, after_gap);
+    let sacks = net.b.poll_transmits(net.now);
+    let sack = parse_sack_value(&parse_wire_chunks(&sacks[0])[0].value);
+    assert_eq!(sack.gaps, vec![(2, 2)]);
+
+    let fills_gap = build_data_chunk(0x03, tsn, 10, 0, 53, b"bad");
+    let fills_gap = build_sctp_packet(sp, dp, b_vtag, &[&fills_gap]);
+    net.b.receive(net.now, net.a.addr, fills_gap);
+    let replies = net.b.poll_transmits(net.now);
+    let sack = replies
+        .iter()
+        .flat_map(|p| parse_wire_chunks(p))
+        .find(|c| c.typ == CT_SACK)
+        .expect("the SACK that closes the gap must not wait");
+    let sack = parse_sack_value(&sack.value);
+    assert_eq!((sack.cum_tsn, sack.gaps), (tsn.wrapping_add(1), vec![]));
+}

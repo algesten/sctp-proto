@@ -2097,6 +2097,130 @@ fn test_assoc_data_without_user_data_is_aborted() -> Result<()> {
 }
 
 #[test]
+fn test_unknown_chunk_rfc9260_action_bits() -> Result<()> {
+    // Test all four RFC 9260 section 3.2 upper-two-bit action classes bundled before DATA:
+    //   0x0F (00): stop, do not report, do not deliver trailing DATA
+    //   0x4F (01): stop, report ERROR(UNRECOGNIZED_CHUNK_TYPE), do not deliver trailing DATA
+    //   0x8F (10): skip, do not report, deliver trailing DATA
+    //   0xCF (11): skip, report ERROR(UNRECOGNIZED_CHUNK_TYPE), deliver trailing DATA
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    // Seed 1 DATA chunk to learn live header and TSN.
+    pair.client_conn_mut(client_ch)
+        .open_stream(0, PayloadProtocolIdentifier::Binary)?
+        .write(b"seed")?;
+    pair.drive_client();
+    let seed_raw = pair.server.inbound.front().expect("seed").2.clone();
+    let seed_pkt = Packet::unmarshal(&seed_raw)?;
+    let mut next_tsn = seed_pkt.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkPayloadData>()
+        .unwrap()
+        .tsn
+        .wrapping_add(1);
+    let mut next_ssn = 1u16;
+    pair.drive();
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .stream(0)?
+            .read_sctp()?
+            .is_some()
+    );
+
+    for (unk_type, expect_data, expect_error) in [
+        (0x0Fu8, false, false),
+        (0x4Fu8, false, true),
+        (0x8Fu8, true, false),
+        (0xCFu8, true, true),
+    ] {
+        let unk_raw = Bytes::copy_from_slice(&[unk_type, 0, 0, 7, b'e', b'x', b't']);
+        let unk_chunk = crate::chunk::chunk_unknown::ChunkUnknown::unmarshal(&unk_raw)?;
+        let pkt = Packet {
+            common_header: CommonHeader {
+                source_port: seed_pkt.common_header.source_port,
+                destination_port: seed_pkt.common_header.destination_port,
+                verification_tag: seed_pkt.common_header.verification_tag,
+            },
+            chunks: vec![
+                Box::new(unk_chunk),
+                Box::new(ChunkPayloadData {
+                    tsn: next_tsn,
+                    stream_identifier: 0,
+                    stream_sequence_number: next_ssn,
+                    beginning_fragment: true,
+                    ending_fragment: true,
+                    payload_type: PayloadProtocolIdentifier::Binary,
+                    user_data: Bytes::from_static(b"after-unknown"),
+                    ..Default::default()
+                }),
+            ],
+        }
+        .marshal()?;
+
+        let now = pair.time;
+        let Some((_, DatagramEvent::AssociationEvent(ae))) =
+            pair.server
+                .endpoint
+                .handle(now, pair.client.addr, None, None, pkt)
+        else {
+            panic!("expected AssociationEvent");
+        };
+        pair.server_conn_mut(server_ch).handle_event(ae);
+
+        // Verify DATA delivery matches bit 7 (0 = stop, 1 = skip & continue).
+        let got_msg = pair.server_conn_mut(server_ch).stream(0)?.read_sctp()?;
+        if expect_data {
+            let chunks = got_msg.expect("trailing DATA must be delivered");
+            let mut buf = vec![0u8; chunks.len()];
+            chunks.read(&mut buf)?;
+            assert_eq!(buf, b"after-unknown");
+            next_tsn = next_tsn.wrapping_add(1);
+            next_ssn = next_ssn.wrapping_add(1);
+        } else {
+            assert!(
+                got_msg.is_none(),
+                "trailing DATA must be ignored for unknown chunk {unk_type:#x}"
+            );
+        }
+
+        // Verify ERROR reporting matches bit 6 (0 = silent, 1 = report cause 6).
+        let mut error_causes = Vec::new();
+        while let Some(tx) = pair.server_conn_mut(server_ch).poll_transmit(now) {
+            if let Payload::RawEncode(raws) = tx.payload {
+                for raw in raws {
+                    let p = Packet::unmarshal(&raw)?;
+                    for ch in p.chunks {
+                        if let Some(err) = ch.as_any().downcast_ref::<ChunkError>() {
+                            for cause in &err.error_causes {
+                                error_causes.push((cause.code, cause.raw.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if expect_error {
+            assert_eq!(
+                error_causes.len(),
+                1,
+                "expected 1 ERROR cause for unknown chunk {unk_type:#x}"
+            );
+            assert_eq!(error_causes[0].0, crate::chunk::UNRECOGNIZED_CHUNK_TYPE);
+            assert_eq!(error_causes[0].1, unk_raw);
+        } else {
+            assert!(
+                error_causes.is_empty(),
+                "unexpected ERROR for unknown chunk {unk_type:#x}: {error_causes:?}"
+            );
+        }
+        assert!(!pair.server_conn_mut(server_ch).is_closed());
+    }
+    Ok(())
+}
+
+#[test]
 fn test_association_handle_packet_before_init() -> Result<()> {
     //let _guard = subscribe();
 

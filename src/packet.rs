@@ -15,6 +15,7 @@ use crate::chunk::chunk_shutdown::ChunkShutdown;
 use crate::chunk::chunk_shutdown_ack::ChunkShutdownAck;
 use crate::chunk::chunk_shutdown_complete::ChunkShutdownComplete;
 use crate::chunk::chunk_type::*;
+use crate::chunk::chunk_unknown::ChunkUnknown;
 use crate::error::{Error, Result};
 use crate::util::*;
 
@@ -71,6 +72,59 @@ pub struct PartialDecode {
     pub(crate) first_chunk_type: ChunkType,
     pub(crate) initiate_tag: Option<u32>,
     pub(crate) cookie: Option<Bytes>,
+}
+
+fn unmarshal_chunks(remaining: &Bytes) -> Result<Vec<Box<dyn Chunk + Send + Sync>>> {
+    let mut chunks: Vec<Box<dyn Chunk + Send + Sync>> = vec![];
+    let mut offset = 0;
+    loop {
+        // Exact match, no more chunks
+        if offset == remaining.len() {
+            break;
+        } else if offset + CHUNK_HEADER_SIZE > remaining.len() {
+            return Err(Error::ErrParseSctpChunkNotEnoughData);
+        }
+
+        let ct = ChunkType(remaining[offset]);
+        let c: Box<dyn Chunk + Send + Sync> = match ct {
+            CT_INIT => Box::new(ChunkInit::unmarshal(&remaining.slice(offset..))?),
+            CT_INIT_ACK => Box::new(ChunkInit::unmarshal(&remaining.slice(offset..))?),
+            CT_ABORT => Box::new(ChunkAbort::unmarshal(&remaining.slice(offset..))?),
+            CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&remaining.slice(offset..))?),
+            CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&remaining.slice(offset..))?),
+            CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&remaining.slice(offset..))?),
+            CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&remaining.slice(offset..))?),
+            CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&remaining.slice(offset..))?),
+            CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&remaining.slice(offset..))?),
+            CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&remaining.slice(offset..))?),
+            CT_I_FORWARD_TSN => Box::new(ChunkIForwardTsn::unmarshal(&remaining.slice(offset..))?),
+            CT_ERROR => Box::new(ChunkError::unmarshal(&remaining.slice(offset..))?),
+            CT_SHUTDOWN => Box::new(ChunkShutdown::unmarshal(&remaining.slice(offset..))?),
+            CT_SHUTDOWN_ACK => Box::new(ChunkShutdownAck::unmarshal(&remaining.slice(offset..))?),
+            CT_SHUTDOWN_COMPLETE => Box::new(ChunkShutdownComplete::unmarshal(
+                &remaining.slice(offset..),
+            )?),
+            _ => {
+                let unknown = ChunkUnknown::unmarshal(&remaining.slice(offset..))?;
+                let keep_going = unknown.should_continue();
+                let chunk_value_padding = get_padding_size(unknown.value_length());
+                offset += CHUNK_HEADER_SIZE + unknown.value_length() + chunk_value_padding;
+                chunks.push(Box::new(unknown));
+                if !keep_going {
+                    // RFC 9260 section 3.2: upper bits 00 / 01 stop processing
+                    // this packet and ignore all further chunks.
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let chunk_value_padding = get_padding_size(c.value_length());
+        offset += CHUNK_HEADER_SIZE + c.value_length() + chunk_value_padding;
+        chunks.push(c);
+    }
+
+    Ok(chunks)
 }
 
 impl PartialDecode {
@@ -131,59 +185,7 @@ impl PartialDecode {
     }
 
     pub(crate) fn finish(self) -> Result<Packet> {
-        let mut chunks = vec![];
-        let mut offset = 0;
-        loop {
-            // Exact match, no more chunks
-            if offset == self.remaining.len() {
-                break;
-            } else if offset + CHUNK_HEADER_SIZE > self.remaining.len() {
-                return Err(Error::ErrParseSctpChunkNotEnoughData);
-            }
-
-            let ct = ChunkType(self.remaining[offset]);
-            let c: Box<dyn Chunk + Send + Sync> = match ct {
-                CT_INIT => Box::new(ChunkInit::unmarshal(&self.remaining.slice(offset..))?),
-                CT_INIT_ACK => Box::new(ChunkInit::unmarshal(&self.remaining.slice(offset..))?),
-                CT_ABORT => Box::new(ChunkAbort::unmarshal(&self.remaining.slice(offset..))?),
-                CT_COOKIE_ECHO => {
-                    Box::new(ChunkCookieEcho::unmarshal(&self.remaining.slice(offset..))?)
-                }
-                CT_COOKIE_ACK => {
-                    Box::new(ChunkCookieAck::unmarshal(&self.remaining.slice(offset..))?)
-                }
-                CT_HEARTBEAT => {
-                    Box::new(ChunkHeartbeat::unmarshal(&self.remaining.slice(offset..))?)
-                }
-                CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(
-                    &self.remaining.slice(offset..),
-                )?),
-                CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(
-                    &self.remaining.slice(offset..),
-                )?),
-                CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&self.remaining.slice(offset..))?),
-                CT_FORWARD_TSN => {
-                    Box::new(ChunkForwardTsn::unmarshal(&self.remaining.slice(offset..))?)
-                }
-                CT_I_FORWARD_TSN => Box::new(ChunkIForwardTsn::unmarshal(
-                    &self.remaining.slice(offset..),
-                )?),
-                CT_ERROR => Box::new(ChunkError::unmarshal(&self.remaining.slice(offset..))?),
-                CT_SHUTDOWN => Box::new(ChunkShutdown::unmarshal(&self.remaining.slice(offset..))?),
-                CT_SHUTDOWN_ACK => Box::new(ChunkShutdownAck::unmarshal(
-                    &self.remaining.slice(offset..),
-                )?),
-                CT_SHUTDOWN_COMPLETE => Box::new(ChunkShutdownComplete::unmarshal(
-                    &self.remaining.slice(offset..),
-                )?),
-                _ => return Err(Error::ErrUnmarshalUnknownChunkType),
-            };
-
-            let chunk_value_padding = get_padding_size(c.value_length());
-            offset += CHUNK_HEADER_SIZE + c.value_length() + chunk_value_padding;
-            chunks.push(c);
-        }
-
+        let chunks = unmarshal_chunks(&self.remaining)?;
         Ok(Packet {
             common_header: self.common_header,
             chunks,
@@ -235,42 +237,7 @@ impl Packet {
             return Err(Error::ErrChecksumMismatch);
         }
 
-        let mut chunks = vec![];
-        let mut offset = PACKET_HEADER_SIZE;
-        loop {
-            // Exact match, no more chunks
-            if offset == raw.len() {
-                break;
-            } else if offset + CHUNK_HEADER_SIZE > raw.len() {
-                return Err(Error::ErrParseSctpChunkNotEnoughData);
-            }
-
-            let ct = ChunkType(raw[offset]);
-            let c: Box<dyn Chunk + Send + Sync> = match ct {
-                CT_INIT => Box::new(ChunkInit::unmarshal(&raw.slice(offset..))?),
-                CT_INIT_ACK => Box::new(ChunkInit::unmarshal(&raw.slice(offset..))?),
-                CT_ABORT => Box::new(ChunkAbort::unmarshal(&raw.slice(offset..))?),
-                CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&raw.slice(offset..))?),
-                CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&raw.slice(offset..))?),
-                CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&raw.slice(offset..))?),
-                CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&raw.slice(offset..))?),
-                CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&raw.slice(offset..))?),
-                CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&raw.slice(offset..))?),
-                CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&raw.slice(offset..))?),
-                CT_I_FORWARD_TSN => Box::new(ChunkIForwardTsn::unmarshal(&raw.slice(offset..))?),
-                CT_ERROR => Box::new(ChunkError::unmarshal(&raw.slice(offset..))?),
-                CT_SHUTDOWN => Box::new(ChunkShutdown::unmarshal(&raw.slice(offset..))?),
-                CT_SHUTDOWN_ACK => Box::new(ChunkShutdownAck::unmarshal(&raw.slice(offset..))?),
-                CT_SHUTDOWN_COMPLETE => {
-                    Box::new(ChunkShutdownComplete::unmarshal(&raw.slice(offset..))?)
-                }
-                _ => return Err(Error::ErrUnmarshalUnknownChunkType),
-            };
-
-            let chunk_value_padding = get_padding_size(c.value_length());
-            offset += CHUNK_HEADER_SIZE + c.value_length() + chunk_value_padding;
-            chunks.push(c);
-        }
+        let chunks = unmarshal_chunks(&raw.slice(PACKET_HEADER_SIZE..))?;
 
         Ok(Packet {
             common_header: CommonHeader {

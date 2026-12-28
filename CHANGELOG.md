@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Bound how long a retransmission timer backs off with `with_max_timer_backoff_ms` #105
   * Reuse reassembly queues for DATA held during stream resets #89
   * Bound receive buffering across TSN gaps and retransmit evicted DATA #87
   * Prevent panics when inserting received DATA into reassembly queues #90

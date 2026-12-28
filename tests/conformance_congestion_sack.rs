@@ -434,6 +434,44 @@ fn t3_rtx_exponential_backoff_and_recovery_after_blackhole() {
 }
 
 #[test]
+fn max_timer_backoff_bounds_the_stall_after_an_outage() {
+    // How long after a 35 second outage a message written at its start arrives.
+    let stall = |max_backoff_ms: Option<u64>| {
+        let mut net = SimNet::handshake_with_configs(
+            EndpointConfig::new(),
+            EndpointConfig::new(),
+            TransportConfig::default()
+                .with_rto_initial_ms(1_000)
+                .with_max_timer_backoff_ms(max_backoff_ms),
+            TransportConfig::default(),
+        );
+        let healed = net.now + Duration::from_secs(35);
+        net.a
+            .assoc_mut()
+            .open_stream(0, PayloadProtocolIdentifier::Binary)
+            .unwrap()
+            .write(b"through the outage")
+            .unwrap();
+
+        while net.now < healed {
+            assert_eq!(net.a.poll_transmits(net.now).len(), 1);
+            net.advance_to_next_timeout().unwrap();
+        }
+        let stall = net.now - healed;
+        net.step();
+        let msgs = net.b.read_all_messages(0);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, b"through the outage");
+        stall
+    };
+
+    // Retransmissions 1, 3, 7, 15, 31, and 63 seconds after the message.
+    assert_eq!(stall(None), Duration::from_secs(28));
+    // Retransmissions 1, 3, 6, 9, ..., 33, and 36 seconds after the message.
+    assert_eq!(stall(Some(3_000)), Duration::from_secs(1));
+}
+
+#[test]
 fn zero_window_backpressure_probe_and_reopen_delivers_all_messages() {
     // Small receive window (2048 B) with slow reader -> triggers a_rwnd == 0 + zero-window probe!
     let mut net = SimNet::handshake_with_configs(

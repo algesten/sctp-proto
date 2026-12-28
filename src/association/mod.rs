@@ -2477,8 +2477,11 @@ impl Association {
         }
 
         // RFC 9260 section 6.2: a dropped chunk MUST get a SACK right away,
-        // and MUST NOT be listed in it.
-        let immediate_sack = d.immediate_sack || dropped;
+        // and MUST NOT be listed in it. While a gap is open any DATA SHOULD
+        // get one too (section 6.7), and so SHOULD the chunk that fills it
+        // (RFC 5681 section 4.2).
+        let gap_open = !self.payload_queue.is_empty();
+        let immediate_sack = d.immediate_sack || dropped || gap_open;
 
         if defer_stream_data {
             // Admission already checked that the TSN is new.

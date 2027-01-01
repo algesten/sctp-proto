@@ -9,6 +9,7 @@
   * Report duplicate DATA and acknowledge it immediately #103
   * Acknowledge DATA that closes a TSN gap immediately #104
   * Bound how long a retransmission timer backs off with `with_max_timer_backoff_ms` #105
+  * Acknowledge a FORWARD-TSN that closes a TSN gap immediately #106
 
 # 0.11.0
 

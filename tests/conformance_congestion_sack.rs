@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use sctp_proto::{EndpointConfig, PayloadProtocolIdentifier, TransportConfig};
+use sctp_proto::{EndpointConfig, PayloadProtocolIdentifier, ReliabilityType, TransportConfig};
 
 #[test]
 fn delayed_ack_fires_at_200ms_on_single_packet_and_immediately_on_second_packet() {
@@ -1459,4 +1459,39 @@ fn data_on_an_invalid_stream_that_closes_a_gap_is_acknowledged_at_once() {
         .expect("the SACK that closes the gap must not wait");
     let sack = parse_sack_value(&sack.value);
     assert_eq!((sack.cum_tsn, sack.gaps), (tsn.wrapping_add(1), vec![]));
+}
+
+/// A FORWARD-TSN follows the same SACK rules as DATA (RFC 3758 section 3.6).
+#[test]
+fn forward_tsn_that_closes_a_gap_is_acknowledged_at_once() {
+    let mut net = SimNet::established();
+    net.a
+        .assoc_mut()
+        .open_stream(0, PayloadProtocolIdentifier::Binary)
+        .unwrap()
+        .set_reliability_params(false, ReliabilityType::Rexmit, 0)
+        .unwrap();
+    let mut pkts = Vec::new();
+    for msg in [b"lost", b"kept"] {
+        net.a.assoc_mut().stream(0).unwrap().write(msg).unwrap();
+        pkts.extend(net.a.poll_transmits(net.now));
+    }
+    let kept_tsn = data_tsn(&parse_wire_chunks(&pkts[1])[0].value);
+    net.b.receive(net.now, net.a.addr, pkts[1].clone());
+    for sack in net.b.poll_transmits(net.now) {
+        net.a.receive(net.now, net.b.addr, sack);
+    }
+
+    // The sender gives up on the first message instead of sending it again.
+    net.now = net.a.poll_timeout().unwrap();
+    net.a.handle_timeout(net.now);
+    let skip = net.a.poll_transmits(net.now).pop().unwrap();
+    assert!(has_chunk_type(&skip, CT_FORWARD_TSN));
+    assert!(!has_chunk_type(&skip, CT_DATA));
+    net.b.receive(net.now, net.a.addr, skip);
+
+    let sacks = net.b.poll_transmits(net.now);
+    assert_eq!(sacks.len(), 1, "the SACK that closes the gap must not wait");
+    let sack = parse_sack_value(&parse_wire_chunks(&sacks[0])[0].value);
+    assert_eq!((sack.cum_tsn, sack.gaps), (kept_tsn, vec![]));
 }

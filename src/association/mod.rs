@@ -3057,13 +3057,12 @@ impl Association {
 
         // RFC 9260 section 6.7: every packet gets a SACK while a gap is open.
         // So does the one that closes it (RFC 5681 section 4.2).
-        if (self.ack_state != AckState::Immediate
+        let can_delay_ack = self.ack_state != AckState::Immediate
             && !sack_immediately
             && !has_packet_loss
             && !self.gap_was_open
-            && self.ack_mode == AckMode::Normal)
-            || self.ack_mode == AckMode::AlwaysDelay
-        {
+            && self.ack_mode == AckMode::Normal;
+        if can_delay_ack || self.ack_mode == AckMode::AlwaysDelay {
             if self.ack_state == AckState::Idle {
                 self.delayed_ack_triggered = true;
             } else {

@@ -2251,7 +2251,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkShutdownComplete)],
+                chunks: vec![Box::new(ChunkShutdownComplete::default())],
             },
         ),
     ];
@@ -2677,6 +2677,100 @@ fn test_association_shutdown_during_write() -> Result<()> {
 
     Ok(())
 }*/
+
+#[test]
+fn test_one_way_shutdown_initiator_reaches_closed() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    // Client initiates one-way graceful shutdown -> emits SHUTDOWN.
+    let now = pair.time;
+    pair.client_conn_mut(client_ch).shutdown()?;
+    // Keep client route registered while shutdown handshake completes (independent of Drained).
+    let _ = pair.client_conn_mut(client_ch).poll_endpoint_event();
+
+    let tx_shutdown = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now)
+        .expect("SHUTDOWN transmit");
+    let Payload::RawEncode(shutdown_pkts) = tx_shutdown.payload else {
+        panic!("expected RawEncode");
+    };
+    assert_eq!(shutdown_pkts.len(), 1);
+    assert!(
+        Packet::unmarshal(&shutdown_pkts[0])?.chunks[0]
+            .as_any()
+            .downcast_ref::<ChunkShutdown>()
+            .is_some()
+    );
+
+    // Server receives SHUTDOWN -> emits SHUTDOWN-ACK.
+    let Some((_, DatagramEvent::AssociationEvent(ae))) =
+        pair.server
+            .endpoint
+            .handle(now, pair.client.addr, None, None, shutdown_pkts[0].clone())
+    else {
+        panic!("expected server AssociationEvent");
+    };
+    pair.server_conn_mut(server_ch).handle_event(ae);
+    let tx_ack = pair
+        .server_conn_mut(server_ch)
+        .poll_transmit(now)
+        .expect("SHUTDOWN-ACK transmit");
+    let Payload::RawEncode(ack_pkts) = tx_ack.payload else {
+        panic!("expected RawEncode");
+    };
+    assert_eq!(ack_pkts.len(), 1);
+    assert!(
+        Packet::unmarshal(&ack_pkts[0])?.chunks[0]
+            .as_any()
+            .downcast_ref::<ChunkShutdownAck>()
+            .is_some()
+    );
+
+    // Client receives SHUTDOWN-ACK -> emits SHUTDOWN-COMPLETE AND transitions to Closed!
+    let Some((_, DatagramEvent::AssociationEvent(ae))) =
+        pair.client
+            .endpoint
+            .handle(now, pair.server.addr, None, None, ack_pkts[0].clone())
+    else {
+        panic!("expected client AssociationEvent");
+    };
+    pair.client_conn_mut(client_ch).handle_event(ae);
+    let tx_complete = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now)
+        .expect("SHUTDOWN-COMPLETE transmit");
+    let Payload::RawEncode(complete_pkts) = tx_complete.payload else {
+        panic!("expected RawEncode");
+    };
+    assert_eq!(complete_pkts.len(), 1);
+    assert!(
+        Packet::unmarshal(&complete_pkts[0])?.chunks[0]
+            .as_any()
+            .downcast_ref::<ChunkShutdownComplete>()
+            .is_some()
+    );
+
+    assert!(
+        pair.client_conn_mut(client_ch).is_closed(),
+        "initiator must transition to Closed after sending SHUTDOWN-COMPLETE"
+    );
+    assert!(pair.client_conn_mut(client_ch).poll_timeout().is_none());
+
+    // Deliver SHUTDOWN-COMPLETE to server -> both peers are Closed.
+    let Some((_, DatagramEvent::AssociationEvent(ae))) =
+        pair.server
+            .endpoint
+            .handle(now, pair.client.addr, None, None, complete_pkts[0].clone())
+    else {
+        panic!("expected server AssociationEvent");
+    };
+    pair.server_conn_mut(server_ch).handle_event(ae);
+    assert!(pair.server_conn_mut(server_ch).is_closed());
+    Ok(())
+}
 
 #[test]
 fn test_assoc_reset_duplicate_reconfig_request() -> Result<()> {

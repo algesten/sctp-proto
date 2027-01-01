@@ -1692,6 +1692,9 @@ impl Association {
 
         for c in &p.chunks {
             self.handle_chunk(&p, c, now)?;
+            if self.state() == AssociationState::Closed {
+                return Ok(());
+            }
         }
 
         self.handle_chunk_end(now);

@@ -2009,6 +2009,115 @@ fn test_assoc_abort() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_user_initiated_abort_stops_processing_bundled_chunks() -> Result<()> {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    establish_session_pair(&mut pair, client_ch, server_ch, 1)?;
+
+    // Send one seed DATA packet to learn live ports, vtag, and TSN.
+    pair.client_conn_mut(client_ch)
+        .open_stream(0, PayloadProtocolIdentifier::Binary)?
+        .write(b"seed")?;
+    pair.drive_client();
+    let seed_raw = pair.server.inbound.front().expect("seed packet").2.clone();
+    let seed_pkt = Packet::unmarshal(&seed_raw)?;
+    let seed_tsn = seed_pkt.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkPayloadData>()
+        .expect("seed DATA")
+        .tsn;
+    pair.drive();
+
+    // Drain seed message and prior events on server.
+    let mut s = pair.server_conn_mut(server_ch).stream(0)?;
+    let chunks = s.read_sctp()?.expect("seed readable");
+    let mut buf = vec![0u8; chunks.len()];
+    chunks.read(&mut buf)?;
+    assert_eq!(buf, b"seed");
+    while pair.server_conn_mut(server_ch).poll().is_some() {}
+
+    let datas_before = pair.server_conn_mut(server_ch).stats().get_num_datas();
+
+    // Bundle user-initiated ABORT (cause 12) followed by a valid next-TSN DATA chunk
+    // (SSN 0 on stream 0) and a HEARTBEAT chunk in the same packet.
+    let bundled = Packet {
+        common_header: seed_pkt.common_header,
+        chunks: vec![
+            Box::new(ChunkAbort {
+                error_causes: vec![crate::chunk::ErrorCause {
+                    code: crate::chunk::USER_INITIATED_ABORT,
+                    raw: Bytes::from_static(b"bye"),
+                }],
+            }),
+            Box::new(ChunkPayloadData {
+                tsn: seed_tsn.wrapping_add(1),
+                stream_identifier: 0,
+                stream_sequence_number: 0,
+                beginning_fragment: true,
+                ending_fragment: true,
+                payload_type: PayloadProtocolIdentifier::Binary,
+                user_data: Bytes::from_static(b"must-not-be-delivered"),
+                ..Default::default()
+            }),
+            Box::new(ChunkHeartbeat {
+                params: vec![Box::new(
+                    crate::param::param_heartbeat_info::ParamHeartbeatInfo {
+                        heartbeat_information: Bytes::from_static(b"hb"),
+                    },
+                )],
+            }),
+        ],
+    }
+    .marshal()?;
+
+    let now = pair.time;
+    let Some((_, DatagramEvent::AssociationEvent(ae))) =
+        pair.server
+            .endpoint
+            .handle(now, pair.client.addr, None, None, bundled)
+    else {
+        panic!("expected AssociationEvent");
+    };
+    let server = pair.server_conn_mut(server_ch);
+    server.handle_event(ae);
+
+    assert!(server.is_closed(), "ABORT must close association");
+    assert_eq!(
+        server.stats().get_num_datas(),
+        datas_before,
+        "trailing DATA bundled after ABORT must never reach handle_data"
+    );
+    assert!(
+        server.streams.is_empty(),
+        "trailing DATA after ABORT must not recreate stream 0"
+    );
+    assert!(
+        server.poll_transmit(now).is_none(),
+        "trailing HEARTBEAT/DATA after ABORT must produce no transmit"
+    );
+    assert!(
+        server.poll_timeout().is_none(),
+        "closed association must not re-arm delayed ACK timer"
+    );
+
+    let mut saw_lost = false;
+    while let Some(ev) = server.poll() {
+        assert!(
+            !matches!(
+                ev,
+                Event::DatagramReceived | Event::Stream(StreamEvent::Readable { .. })
+            ),
+            "trailing DATA after ABORT must not emit readable events: {ev:?}"
+        );
+        if matches!(ev, Event::AssociationLost { .. }) {
+            saw_lost = true;
+        }
+    }
+    assert!(saw_lost, "ABORT must emit AssociationLost");
+    Ok(())
+}
+
 /// Between two real endpoints, a DATA chunk with no user data draws an ABORT
 /// that the peer accepts, and both ends close. RFC 9260 section 6.2.
 #[test]
